@@ -1,0 +1,725 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"golang.org/x/sys/unix"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func (e *env) bind(cat string, stage ...string) string {
+	e.t.Helper()
+	path := filepath.Join(e.base, cat)
+	e.must(os.Mkdir(path, 0700))
+	e.call(append([]string{"bind", cat, path}, stage...)...)
+	return path
+}
+
+func (e *env) post(cat string, files ...string) string {
+	e.t.Helper()
+	e.must(os.WriteFile(e.nzb, []byte("<nzb>"+strings.Join(files, "")+"</nzb>"), 0600))
+	return strings.TrimSpace(e.call("add", e.nzb, cat))
+}
+
+func TestPublishPack(t *testing.T) {
+	e := newEnv(t)
+	out := e.bind("tv")
+	m := e.nntp
+	id := e.post("tv", m.post("Show.S01E01.mkv", []byte("one"), 3), m.post("Show.S01E02.mkv", []byte("two"), 3), m.post("Show.S01E01.srt", []byte("sub"), 3))
+	dir := filepath.Join(out, "job-"+id)
+	e.call("fetch", id)
+	side := filepath.Join(dir, "Show.S01E01.srt")
+	if e.read(side) != "sub" || !strings.Contains(e.call("history"), "completed") {
+		t.Fatal("missing publication")
+	}
+	e.call("forget", id)
+	for i := 1; i <= 2; i++ {
+		e.must(os.Rename(filepath.Join(dir, fmt.Sprintf("Show.S01E%02d.mkv", i)), filepath.Join(e.base, fmt.Sprint(i))))
+		e.call("process")
+		if i == 1 && e.read(side) != "sub" {
+			t.Fatal("lost sidecar during pack import")
+		}
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) || e.call("history") != "" {
+		t.Fatalf("claim %v", err)
+	}
+}
+
+func zipFile(t *testing.T, name string, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	w, err := z.Create(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err = z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func (e *env) tool(dir string, cmd string, args ...string) {
+	e.t.Helper()
+	c := exec.Command(cmd, args...)
+	c.Dir = dir
+	if log, err := c.CombinedOutput(); err != nil {
+		e.t.Fatalf("%s: %v %s", cmd, err, log)
+	}
+}
+func TestArchive(t *testing.T) {
+	e := newEnv(t)
+	out := e.bind("movies")
+	inner := zipFile(t, "sub/Movie.2024.mkv", []byte("sample film"))
+	data := zipFile(t, "inner.zip", inner)
+	id := e.post("movies", e.nntp.post("outer.zip", data, len(data)))
+	e.call("fetch", id)
+	if e.read(filepath.Join(out, "job-"+id, "Movie.2024.mkv")) != "sample film" {
+		t.Fatal("nested contents")
+	}
+}
+
+func TestRepair(t *testing.T) {
+	for _, how := range []string{"obfuscated", "missing", "body", "damaged", "whole", "unrecoverable"} {
+		t.Run(how, func(t *testing.T) {
+			e := newEnv(t)
+			out := e.bind("movies")
+			dir := t.TempDir()
+			name := "Film.2024.mkv"
+			data := []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef")
+			e.must(os.WriteFile(filepath.Join(dir, name), data, 0600))
+			blocks := "-c4"
+			if how == "whole" {
+				blocks = "-c8"
+			}
+			e.tool(dir, "par2", "c", "-q", "-t1", "-s4", blocks, "-n1", "set.par2", name)
+			posted := "obfuscated"
+			upload := bytes.Clone(data)
+			if how != "obfuscated" {
+				posted = name
+			}
+			switch how {
+			case "body":
+				e.configure("precheck=false")
+				fallthrough
+			case "missing":
+				e.nntp.lose(name, 2)
+			case "whole":
+				for part := 1; part <= 4; part++ {
+					e.nntp.lose(name, part)
+				}
+			case "damaged":
+				upload[0] ^= 1
+			case "unrecoverable":
+				clear(upload)
+			}
+			files := []string{e.nntp.post(posted, upload, 8, 8, 8, 8)}
+			paths, err := filepath.Glob(filepath.Join(dir, "*.par2"))
+			e.must(err)
+			for _, v := range paths {
+				b := []byte(e.read(v))
+				files = append(files, e.nntp.post(filepath.Base(v), b, len(b)))
+			}
+			id := e.post("movies", files...)
+			if how == "unrecoverable" {
+				if err := e.try("fetch", id); err == nil || !strings.Contains(e.call("history"), "repair impossible") || e.disk().Allocated != 0 {
+					t.Fatalf("failed repair: %v", err)
+				}
+				return
+			}
+			e.call("fetch", id)
+			if e.read(filepath.Join(out, "job-"+id, name)) != string(data) {
+				t.Fatal("repair content mismatch")
+			}
+		})
+	}
+}
+
+func TestPostWorker(t *testing.T) {
+	e := newEnv(t)
+	out := e.bind("tv")
+	e.call("discard", "1")
+	data := zipFile(t, "Show.S01E01.mkv", []byte("movie"))
+	id := e.post("tv", e.nntp.post("show.zip", data, len(data)))
+	stop := e.startWorker()
+	dir := filepath.Join(out, "job-"+id)
+	e.within(3*time.Second, "publication", func() bool { return strings.Contains(e.call("history"), "completed") })
+	e.must(os.Rename(filepath.Join(dir, "Show.S01E01.mkv"), filepath.Join(e.base, "library")))
+	e.within(promptly, "move cleanup", func() bool { return strings.Contains(e.call("history"), "claimed") })
+	stop()
+}
+
+func TestArchivePolicy(t *testing.T) {
+	for _, test := range []struct{ name, member, reason string }{
+		{"escape", "../../bad.txt", "unsafe archive path"}, {"absolute", "/etc/file", "unsafe archive path"}, {"disc", "Film.iso", "disc image"}, {"executable", "unexpected.EXE", "executable"}, {"empty", "readme.txt", "no video"}, {"deep", "nested", "nested archive limit"}, {"broken", "broken", "archive listing failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e := newEnv(t)
+			out := e.bind("tv")
+			data := zipFile(t, test.member, []byte("unwanted"))
+			if test.name == "deep" {
+				for range maxDepth {
+					data = zipFile(t, "nested.zip", data)
+				}
+			}
+			if test.name == "broken" {
+				data = []byte("this isn't a zip")
+			}
+			id := e.post("tv", e.nntp.post("release.zip", data, len(data)))
+			if err := e.try("fetch", id); err == nil || !strings.Contains(err.Error(), test.reason) {
+				t.Fatalf("expected %s, got %v", test.reason, err)
+			}
+			if !strings.Contains(e.call("history"), "failed") || e.disk().Allocated != 0 || len(e.disk().Unknown) != 0 {
+				t.Fatal(e.call("disk"))
+			}
+			if names, err := os.ReadDir(out); err != nil || len(names) != 1 {
+				t.Fatal("failed job published", names, err)
+			}
+		})
+	}
+}
+
+func TestEncrypted(t *testing.T) {
+	for _, how := range []string{"metadata", "filename", "hold", "expire", "wrong", "missing"} {
+		t.Run(how, func(t *testing.T) {
+			e := newEnv(t)
+			out := e.bind("movies")
+			dir := t.TempDir()
+			e.must(os.WriteFile(filepath.Join(dir, "Film.mkv"), []byte("protected"), 0600))
+			e.tool(dir, "7z", "a", "-pmypw", "-mhe=on", "data.7z", "Film.mkv")
+			data := []byte(e.read(filepath.Join(dir, "data.7z")))
+			meta := ""
+			switch how {
+			case "hold", "expire":
+				e.configure("[category.movies]", "password_hold_hours=1")
+			case "filename":
+				e.nzb = filepath.Join(e.base, "Film {{mypw}}.nzb")
+			case "metadata":
+				meta = `<head><meta type="password">mypw</meta></head>`
+			case "wrong":
+				meta = `<head><meta type="password">wrong</meta></head>`
+			}
+			id := e.post("movies", meta, e.nntp.post("data.7z", data, len(data)))
+			err := e.try("fetch", id)
+			if strings.Contains(e.call("queue")+e.call("history")+fmt.Sprint(err), "mypw") {
+				t.Fatal("password leaked")
+			}
+			switch how {
+			case "hold", "expire":
+				if e.job(2).State != "held" || e.disk().Allocated == 0 {
+					t.Fatalf("no hold: %v %s", err, e.call("queue"))
+				}
+				db := e.db()
+				if how == "expire" {
+					_, err = db.Exec("UPDATE jobs SET password_until=unixepoch()-1 WHERE id=2")
+					e.must(err)
+					e.call("process")
+					if e.disk().Allocated != 0 || !strings.Contains(e.call("history"), "expired") {
+						t.Fatal("expiry failed")
+					}
+					return
+				}
+				e.must(supplyPassword(db, id, strings.NewReader("mypw\n")))
+				e.call("process")
+			case "missing", "wrong":
+				if err == nil || !strings.Contains(e.call("history"), "password") || e.disk().Allocated != 0 {
+					t.Fatalf("password failure: %v %s", err, e.call("history"))
+				}
+				return
+			default:
+				e.must(err)
+			}
+			if e.read(filepath.Join(out, "job-"+id, "Film.mkv")) != "protected" {
+				t.Fatal("wrong output")
+			}
+		})
+	}
+}
+
+func TestPublishRecovery(t *testing.T) {
+	for _, point := range []string{"tool-started", "extracting-member", "derived-linked", "staged-file", "before-publish", "after-publish", "published"} {
+		t.Run(point, func(t *testing.T) {
+			e := newEnv(t)
+			out := e.bind("tv")
+			data := zipFile(t, "Release.mkv", []byte("payload"))
+			id := e.post("tv", e.nntp.post("release.zip", data, len(data)))
+			target := filepath.Join(out, "job-"+id)
+			e.must(os.Mkdir(target, 0700))
+			stranger := filepath.Join(target, "other")
+			e.must(os.WriteFile(stranger, []byte("stranger"), 0600))
+			if !e.crash(point, "", "fetch", id) {
+				t.Fatalf("missed %s", point)
+			}
+			if point == "before-publish" || point == "after-publish" || point == "published" {
+				d := e.disk()
+				if d.Devices[d.Outputs[0].Device].Allocated != d.Allocated {
+					t.Fatal("counted the same source and staged inode twice")
+				}
+			}
+			published := target + ".2"
+			if point != "after-publish" && point != "published" {
+				if _, err := os.Stat(published); !os.IsNotExist(err) {
+					t.Fatal("published incomplete output")
+				}
+			}
+			e.call("process")
+			e.call("process")
+			if e.read(stranger) != "stranger" || e.read(filepath.Join(published, "Release.mkv")) != "payload" {
+				t.Fatal("publication mismatch")
+			}
+			d := e.disk()
+			if d.Allocated != 0 || len(d.Unknown) != 0 || d.Pending != 0 || len(d.Outputs) != 1 || len(d.Outputs[0].Unknown) != 1 || len(d.Outputs[0].Items) != 1 {
+				t.Fatalf("unreconciled %+v", d)
+			}
+		})
+	}
+}
+
+func TestClaims(t *testing.T) {
+	for _, how := range []string{"copy", "hardlink", "replace", "unmounted", "absent", "expire", "receipt-only", "unknown"} {
+		t.Run(how, func(t *testing.T) {
+			e := newEnv(t)
+			out := e.bind("tv")
+			settings := []string{"[category.tv]", "warn_bytes=2"}
+			if how == "expire" {
+				settings = append(settings, "expire_days=1")
+			}
+			if how == "receipt-only" {
+				settings = append(settings, "detect_moves=false")
+			}
+			e.configure(settings...)
+			id := e.post("tv", e.nntp.post("Show.mkv", []byte("main"), 4), e.nntp.post("Show.srt", []byte("sub"), 3))
+			e.call("fetch", id)
+			dir := filepath.Join(out, "job-"+id)
+			file, side := filepath.Join(dir, "Show.mkv"), filepath.Join(dir, "Show.srt")
+			library := filepath.Join(e.base, "library")
+			switch how {
+			case "copy":
+				e.must(os.WriteFile(library, []byte(e.read(file)), 0600))
+			case "hardlink":
+				e.must(os.Link(file, library))
+			case "replace":
+				e.must(os.Rename(file, library))
+				e.must(os.WriteFile(file, []byte("other"), 0600))
+			case "unmounted":
+				e.must(os.Rename(out, out+".saved"))
+				e.must(os.Mkdir(out, 0700))
+				e.call("process")
+				if e.disk().Outputs[0].Warning == "" || e.read(filepath.Join(out+".saved", "job-"+id, "Show.srt")) != "sub" {
+					t.Fatal("missing mount")
+				}
+				e.must(os.Remove(out))
+				e.must(os.Rename(out+".saved", out))
+			case "receipt-only":
+				e.must(os.Rename(file, library))
+			case "unknown":
+				e.must(os.WriteFile(filepath.Join(dir, "other"), []byte("stranger"), 0600))
+			}
+			_, err := e.db().Exec("UPDATE publications SET published=unixepoch()-10*86400")
+			e.must(err)
+			e.call("process")
+			if how != "expire" {
+				d := e.disk().Outputs[0]
+				if len(d.Items) != 1 || !strings.Contains(d.Items[0].Reason, "warning") || e.read(side) != "sub" {
+					t.Fatalf("unclaimed %+v", d)
+				}
+				if how == "replace" {
+					if d.Items[0].Cleanup == "" || e.read(file) != "other" {
+						t.Fatal("lost replacement")
+					}
+					return
+				}
+				if err := e.try("claim", id); (err != nil) != (how == "unknown") {
+					t.Fatalf("claim: %v", err)
+				}
+			}
+			if how == "unknown" {
+				if e.read(filepath.Join(dir, "other")) != "stranger" || e.disk().Outputs[0].Items[0].Cleanup == "" {
+					t.Fatal("lost stranger")
+				}
+				return
+			}
+			if _, err := os.Stat(dir); !os.IsNotExist(err) || !strings.Contains(e.call("history"), "claimed") {
+				t.Fatalf("claim: %v %s", err, e.call("history"))
+			}
+			if (how == "copy" || how == "hardlink") && e.read(library) != "main" {
+				t.Fatal("removed import")
+			}
+		})
+	}
+}
+
+func TestCrossDevice(t *testing.T) {
+	if !inMountNamespace(t) {
+		return
+	}
+	for _, point := range []string{"copy-verified", "staged-file", "before-publish", "after-publish", "full"} {
+		t.Run(point, func(t *testing.T) {
+			e := newEnv(t)
+			dest := mount(t, 4)
+			out, stage := filepath.Join(dest, "tv"), filepath.Join(dest, "stage")
+			e.must(os.Mkdir(out, 0700))
+			e.must(os.Mkdir(stage, 0700))
+			if err := e.try("bind", "tv", out); err == nil {
+				t.Fatal("bound without staging")
+			}
+			if err := e.try("bind", "tv", out, filepath.Join(out, "stage")); err == nil {
+				t.Fatal("stage in watched root")
+			}
+			e.call("bind", "tv", out, stage)
+			data := bytes.Repeat([]byte("video"), 1000)
+			id := e.post("tv", e.nntp.post("Show.mkv", data, len(data)), e.nntp.post("Show.srt", []byte("sub"), 3))
+			if point == "full" {
+				fill := competingWriter(t, dest)
+				e.must(fill(1 << 20))
+				if err := e.try("fetch", id); !errors.Is(err, errSpace) || e.nntp.bodies.Load() != 0 {
+					t.Fatalf("admission %v", err)
+				}
+				e.must(fill(4 << 20))
+				inject(t, func(name string) error {
+					if name == "file-done" {
+						return fill(1 << 20)
+					}
+					return nil
+				})
+				if err := e.try("fetch", id); !errors.Is(err, errSpace) {
+					t.Fatalf("failed to stop %v", err)
+				}
+				e.must(fill(4 << 20))
+				inject(t, func(string) error { return nil })
+				e.call("fetch", id)
+			} else {
+				if !e.crash(point, "", "fetch", id) {
+					t.Fatal("missed crash")
+				}
+				if point != "after-publish" {
+					if list, err := os.ReadDir(out); err != nil || len(list) != 1 {
+						t.Fatal("partial publication", list)
+					}
+				}
+				e.call("process")
+			}
+			d := e.disk()
+			if d.Devices[d.Outputs[0].Device].Allocated != d.Outputs[0].Allocated {
+				t.Fatal("destination not accounted for")
+			}
+			if e.read(filepath.Join(out, "job-"+id, "Show.mkv")) != string(data) || len(d.Outputs) != 1 || d.Outputs[0].Reserved != 0 || len(d.Outputs[0].Unknown) != 0 || d.Allocated != 0 || d.Reserved != 0 {
+				t.Fatalf("cross-device %+v", d)
+			}
+			if list, err := os.ReadDir(stage); err != nil || len(list) != 1 {
+				t.Fatal("staging leaked", list)
+			}
+		})
+	}
+}
+
+func TestStandalone(t *testing.T) {
+	e := newEnv(t)
+	out := e.bind("default")
+	for _, name := range []string{"only.txt", "only.srt", "only.iso"} {
+		id := e.post("default", e.nntp.post(name, []byte("value"), 5))
+		e.call("fetch", id)
+		if e.read(filepath.Join(out, "job-"+id, name)) != "value" {
+			t.Fatal("lost standalone payload")
+		}
+		e.call("claim", id)
+	}
+	if err := e.try("bind", "movies", out); err == nil {
+		t.Fatal("reused root")
+	}
+	if err := e.try("bind", "movies", e.root); err == nil {
+		t.Fatal("used download root")
+	}
+}
+
+func TestSandbox(t *testing.T) {
+	e := newEnv(t)
+	secret := filepath.Join(e.state, "config.toml")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p := processing{ctx: ctx}
+	for _, args := range [][]string{{"cat", secret}, {"touch", "/work/writable"}, {"touch", "/escape"}} {
+		_, code, err := p.tool(findTool(args[0]), args[1:], nil, "", io.Discard, 0)
+		if err != nil || code == 0 {
+			t.Fatalf("sandbox allowed %v: code=%d err=%v", args, code, err)
+		}
+	}
+	inject(t, func(point string) error {
+		if point == "tool-started" {
+			cancel()
+		}
+		return nil
+	})
+	start := time.Now()
+	if _, _, err := p.tool(findTool("sleep"), []string{"60"}, nil, "", io.Discard, 0); !errors.Is(err, context.Canceled) || time.Since(start) > promptly {
+		t.Fatalf("cancellation %v", err)
+	}
+}
+
+func TestArchiveLimits(t *testing.T) {
+	for _, listing := range []string{"Path = ../bad\nSize = 3", "Path = file\nSize = 3\nAttributes = A lrwxrwxrwx", "Path = file\nSize = 3\nHard Link = elsewhere", "Path = file\nSize = 3\nAttributes = A prwxrwxrwx", "Path = file\nSize = 999999999999999999", strings.Repeat("Path = a\nSize = 4\n\n", maxEntries+1)} {
+		if _, err := members(listing, false); err == nil {
+			t.Fatal("accepted invalid archive metadata")
+		}
+	}
+	var buf bytes.Buffer
+	stream := limitedOutput{w: &buf, left: 3}
+	if _, err := stream.Write([]byte("larger")); err == nil || buf.Len() != 0 {
+		t.Fatal("wrote beyond limit")
+	}
+}
+
+func TestRootLocks(t *testing.T) {
+	e := newEnv(t)
+	out := e.bind("movies")
+	f, err := os.Open(out)
+	e.must(err)
+	defer f.Close()
+	e.must(unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	if err = e.try("process"); !errors.Is(err, unix.EWOULDBLOCK) {
+		t.Fatalf("ignored locked root: %v", err)
+	}
+}
+
+func TestP2J(t *testing.T) {
+	repo := os.Getenv("NZBDUCK_P2J")
+	if repo == "" {
+		t.Skip("set NZBDUCK_P2J to a local P2J checkout")
+	}
+	e := newEnv(t)
+	for cat, name := range map[string]string{"tv": "Supergirl.S03E01.1080p.BluRay.x264-GROUP.mkv", "movies": "Arrival.2016.1080p.BluRay.x264-GROUP.mkv"} {
+		e.bind(cat)
+		data := bytes.Repeat([]byte(cat), 1024)
+		id := e.post(cat, e.nntp.post(name, data, len(data)), e.nntp.post("side.srt", []byte("side"), 4))
+		e.call("fetch", id)
+	}
+	file, err := filepath.Abs("testdata/p2j_test.go")
+	e.must(err)
+	overlay, err := json.Marshal(map[string]any{"Replace": map[string]string{filepath.Join(repo, "internal/scanner/nzbduck_test.go"): file}})
+	e.must(err)
+	spec := filepath.Join(e.base, "overlay.json")
+	e.must(os.WriteFile(spec, overlay, 0600))
+	t.Setenv("DUCK_IMPORT_TEST", e.base)
+	e.tool(repo, "go", "test", "-p", "2", "-count=1", "-overlay", spec, "-run", "^TestDuckImport$", "./internal/scanner")
+	e.call("process")
+	if strings.Count(e.call("history"), "claimed") != 2 {
+		t.Fatal(e.call("history"))
+	}
+	n := 0
+	e.must(filepath.Walk(filepath.Join(e.base, "library"), func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if filepath.Ext(path) == ".mkv" {
+			n++
+		}
+		return nil
+	}))
+	if n != 2 {
+		t.Fatal("expected two imported videos")
+	}
+	for _, r := range e.disk().Outputs {
+		if len(r.Unknown)+len(r.Items) != 0 {
+			t.Fatalf("P2J leftovers %+v", r)
+		}
+	}
+}
+
+func TestUnrar(t *testing.T) {
+	// RAR4 store block containing the five bytes "hello".
+	e := newEnv(t)
+	out := e.bind("movies")
+	data, err := base64.StdEncoding.DecodeString("UmFyIRoHAM+QcwAADQAAAAAAAADeanQAgC4ABQAAAAUAAAADhqYQNgAAAAAUMA4ApIEAAE1vdmllLjIwMjAubWt2aGVsbG8EsHsAAAcA")
+	e.must(err)
+	id := e.post("movies", e.nntp.post("Movie.rar", data, len(data)))
+	e.call("fetch", id)
+	if e.read(filepath.Join(out, "job-"+id, "Movie.2020.mkv")) != "hello" {
+		t.Fatal("RAR payload")
+	}
+}
+
+func TestUnsafeArchiveLink(t *testing.T) {
+	e := newEnv(t)
+	e.bind("movies")
+	var b bytes.Buffer
+	z := zip.NewWriter(&b)
+	h := &zip.FileHeader{Name: "link.mkv"}
+	h.SetMode(os.ModeSymlink | 0777)
+	w, err := z.CreateHeader(h)
+	e.must(err)
+	_, err = w.Write([]byte("/etc/passwd"))
+	e.must(err)
+	e.must(z.Close())
+	id := e.post("movies", e.nntp.post("link.zip", b.Bytes(), b.Len()))
+	if err = e.try("fetch", id); err == nil || !strings.Contains(err.Error(), "links") {
+		t.Fatalf("symlink accepted %v", err)
+	}
+}
+
+func TestMoveRollback(t *testing.T) {
+	e := newEnv(t)
+	out := e.bind("tv")
+	id := e.post("tv", e.nntp.post("Show.mkv", []byte("main"), 4), e.nntp.post("Show.srt", []byte("sub"), 3))
+	e.call("fetch", id)
+	dir := filepath.Join(out, "job-"+id)
+	open, err := os.Open(dir)
+	e.must(err)
+	defer open.Close()
+	video, library := filepath.Join(dir, "Show.mkv"), filepath.Join(e.base, "library")
+	e.must(os.Rename(video, library))
+	// An importer can undo a move through an open descriptor even after
+	// NZBduck has renamed the directory into quarantine.
+	inject(t, func(point string) error {
+		if point == "claim-quarantined" {
+			e.must(unix.Renameat(unix.AT_FDCWD, library, int(open.Fd()), "Show.mkv"))
+			return errors.New("interrupted cleanup")
+		}
+		return nil
+	})
+	e.call("process")
+	inject(t, func(string) error { return nil })
+	e.call("process")
+	if e.read(video) != "main" || e.read(filepath.Join(dir, "Show.srt")) != "sub" || e.disk().Pending != 0 {
+		t.Fatal("automatic claim consumed a rolled-back import")
+	}
+	e.must(os.Rename(video, library))
+	e.call("process")
+	if !strings.Contains(e.call("history"), "claimed") || e.read(library) != "main" {
+		t.Fatal("successful import did not finish")
+	}
+}
+
+func TestClaimCrash(t *testing.T) {
+	for _, point := range []string{"claim-quarantined", "quarantined", "unlinked"} {
+		t.Run(point, func(t *testing.T) {
+			e := newEnv(t)
+			out := e.bind("movies")
+			id := e.post("movies", e.nntp.post("Arrival.2016.mkv", []byte("payload"), 7))
+			e.call("fetch", id)
+			if !e.crash(point, "", "claim", id) {
+				t.Fatalf("missed %s", point)
+			}
+			if _, err := os.Stat(filepath.Join(out, "job-"+id)); !os.IsNotExist(err) {
+				t.Fatal("disposal still in watch tree")
+			}
+			d := e.disk()
+			if len(d.Unknown) != 0 || len(d.Outputs[0].Unknown) != 0 || d.Outputs[0].Items[0].Cleanup == "" {
+				t.Fatalf("lost disposal %+v", d)
+			}
+			e.call("process")
+			if !strings.Contains(e.call("history"), "claimed") || len(e.disk().Unknown) != 0 {
+				t.Fatal("failed claim replay")
+			}
+		})
+	}
+}
+
+func TestInterruptedBinding(t *testing.T) {
+	e := newEnv(t)
+	path := filepath.Join(e.base, "tv")
+	e.must(os.Mkdir(path, 0700))
+	if !e.crash("root-intent", "", "bind", "tv", path) {
+		t.Fatal("binding not journaled")
+	}
+	e.call("bind", "tv", path)
+	e.must(os.Rename(filepath.Join(path, marker), filepath.Join(e.base, "saved")))
+	if err := e.try("bind", "tv", path); err == nil {
+		t.Fatal("recreated missing marker of live root")
+	}
+}
+
+func TestExpansionWait(t *testing.T) {
+	if !inMountNamespace(t) {
+		return
+	}
+	base := mount(t, 4)
+	e := newEnvAt(t, t.TempDir(), filepath.Join(base, "work"))
+	out := filepath.Join(base, "tv")
+	e.must(os.Mkdir(out, 0700))
+	e.call("bind", "tv", out)
+	data := zipFile(t, "Show.mkv", bytes.Repeat([]byte("a"), 2<<20))
+	id := e.post("tv", e.nntp.post("show.zip", data, len(data)))
+	fill := competingWriter(t, base)
+	e.must(fill(2 << 20))
+	if err := e.try("fetch", id); !errors.Is(err, errSpace) {
+		t.Fatalf("expansion %v", err)
+	}
+	d := e.disk()
+	if d.Available < d.Floor || d.Reserved != 0 || d.Allocated != d.Block || e.job(2).State != "verifying" {
+		t.Fatalf("expansion exceeded budget %+v", d)
+	}
+	e.must(fill(4 << 20))
+	e.call("process")
+	if len(e.read(filepath.Join(out, "job-"+id, "Show.mkv"))) != 2<<20 || e.nntp.bodies.Load() != 1 {
+		t.Fatal("did not resume post-processing")
+	}
+}
+
+func TestPublishReplacement(t *testing.T) {
+	e := newEnv(t)
+	out := e.bind("movies")
+	id := e.post("movies", e.nntp.post("Release.mkv", []byte("video"), 5))
+	if !e.crash("after-publish", "", "fetch", id) {
+		t.Fatal("missed rename")
+	}
+	file := filepath.Join(out, "job-"+id, "Release.mkv")
+	e.must(os.Rename(file, filepath.Join(e.base, "real")))
+	e.must(os.WriteFile(file, []byte("replacement"), 0600))
+	e.call("process")
+	if e.job(2).State != "publishing" || e.read(file) != "replacement" || e.disk().Allocated == 0 || e.disk().Outputs[0].Items[0].Cleanup == "" {
+		t.Fatal(e.call("disk"))
+	}
+}
+
+func TestMissingTool(t *testing.T) {
+	e := newEnv(t)
+	e.bind("default")
+	data := zipFile(t, "doc.txt", []byte("text"))
+	id := e.post("default", e.nntp.post("data.zip", data, len(data)))
+	old := os.Getenv("PATH")
+	t.Setenv("PATH", t.TempDir())
+	if err := e.try("fetch", id); err == nil || e.job(2).State != "verifying" || len(e.disk().ToolErrors) == 0 {
+		t.Fatalf("missing tools: %v", err)
+	}
+	t.Setenv("PATH", old)
+	e.call("process")
+	if !strings.Contains(e.call("history"), "completed") {
+		t.Fatal("missing tool recovery")
+	}
+}
+
+func TestPostCleanupOwner(t *testing.T) {
+	e := newEnv(t)
+	e.call("fetch")
+	if !e.crash("terminal-committed", "", "discard", "1") {
+		t.Fatal("no cleanup intent")
+	}
+	root, err := os.Open(e.root)
+	e.must(err)
+	defer root.Close()
+	w := worker{db: e.db(), root: root, post: 1}
+	e.must(w.tidy(0))
+	if d := e.disk(); d.Pending != 1 || d.Allocated == 0 {
+		t.Fatal("cleanup timer raced active post-processor")
+	}
+	w.post = 0
+	w.tidied = time.Time{}
+	e.must(w.tidy(0))
+	if d := e.disk(); d.Pending != 0 || d.Allocated != 0 {
+		t.Fatal("cleanup not resumed")
+	}
+}

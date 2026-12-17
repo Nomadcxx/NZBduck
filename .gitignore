@@ -1,0 +1,18 @@
+web/node_modules/
+dist/
+/nzbduck
+/installer
+/local-state/
+/queue.db*
+/config.toml
+*.log
+/web/*.tsbuildinfo
+
+# Local planning and design drafts
+/HANDOVER*.md
+/docs/superpowers/
+/design-system/
+/docs/brand/*
+!/docs/brand/svg/
+!/docs/brand/exports/
+/docs/brand/exports/site.webmanifest

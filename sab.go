@@ -1,0 +1,1192 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func sabError(w http.ResponseWriter, msg string) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": false, "error": msg})
+}
+
+func sabParam(r *http.Request, keys ...string) string {
+	for _, k := range keys {
+		if v := r.URL.Query().Get(k); v != "" {
+			return v
+		}
+		if r.Form != nil {
+			if v := r.Form.Get(k); v != "" {
+				return v
+			}
+		}
+		if r.MultipartForm != nil {
+			if vals := r.MultipartForm.Value[k]; len(vals) > 0 && vals[0] != "" {
+				return vals[0]
+			}
+		}
+	}
+	return ""
+}
+
+func (d *daemon) handleSAB(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		ct := strings.ToLower(r.Header.Get("Content-Type"))
+		if strings.HasPrefix(ct, "multipart/form-data") {
+			r.Body = http.MaxBytesReader(w, r.Body, maxNZBSize+(1<<20))
+			if err := r.ParseMultipartForm(4 << 20); err != nil {
+				sabError(w, "invalid multipart upload or NZB exceeds limit")
+				return
+			}
+			defer func() {
+				if r.MultipartForm != nil {
+					_ = r.MultipartForm.RemoveAll()
+				}
+			}()
+		} else {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			_ = r.ParseForm()
+		}
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(sabParam(r, "mode")))
+	output := strings.ToLower(strings.TrimSpace(sabParam(r, "output")))
+
+	switch mode {
+	case "version":
+		if output == "text" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = io.WriteString(w, sabVersion+"\n")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"version": sabVersion})
+		return
+	case "auth":
+		writeJSON(w, http.StatusOK, map[string]any{"auth": "apikey"})
+		return
+	}
+
+	_, cfg := d.snapshot()
+	key := strings.TrimSpace(sabParam(r, "apikey"))
+	if key == "" {
+		key = extractAPIKeyHeader(r)
+	}
+	fullAuth := matchSecret(key, cfg.APIKey)
+	nzbAuth := matchSecret(key, cfg.NZBKey)
+	if !fullAuth {
+		if nzbAuth && (mode == "addfile" || mode == "addurl") {
+			// Permitted by add-only NZB key.
+		} else {
+			sabError(w, "API Key Incorrect")
+			return
+		}
+	}
+
+	switch mode {
+	case "addfile":
+		d.sabAddFile(w, r)
+	case "addurl":
+		d.sabAddURL(w, r)
+	case "queue":
+		d.sabQueue(w, r)
+	case "history":
+		d.sabHistory(w, r)
+	case "retry":
+		d.sabRetry(w, r)
+	case "retry_all":
+		d.sabRetryAll(w, r)
+	case "get_config":
+		d.sabGetConfig(w, r)
+	case "fullstatus", "status":
+		d.sabFullStatus(w, r)
+	case "get_cats":
+		d.sabGetCats(w, r)
+	case "pause":
+		_ = setGlobalPause(d.db, true, 0)
+		d.wake()
+		writeJSON(w, http.StatusOK, map[string]any{"status": true})
+	case "resume":
+		_ = setGlobalPause(d.db, false, 0)
+		d.wake()
+		writeJSON(w, http.StatusOK, map[string]any{"status": true})
+	case "pause_pp":
+		_ = setGlobalPausePP(d.db, true)
+		writeJSON(w, http.StatusOK, map[string]any{"status": true})
+	case "resume_pp":
+		_ = setGlobalPausePP(d.db, false)
+		d.wake()
+		writeJSON(w, http.StatusOK, map[string]any{"status": true})
+	case "warnings":
+		d.sabWarnings(w, r)
+	case "server_stats":
+		d.sabServerStats(w, r)
+	case "get_files":
+		d.sabGetFiles(w, r)
+	case "switch":
+		d.sabSwitch(w, r)
+	case "change_cat":
+		d.sabChangeCat(w, r)
+	case "priority":
+		d.sabPriority(w, r)
+	case "rename":
+		d.sabRename(w, r)
+	case "change_opts", "change_script":
+		writeJSON(w, http.StatusOK, map[string]any{"status": true})
+	case "config":
+		d.sabConfigAction(w, r)
+	default:
+		sabError(w, "not implemented")
+	}
+}
+
+func normalizeSABCat(raw string) string {
+	c := strings.TrimSpace(raw)
+	if c == "" || c == "*" || strings.EqualFold(c, "default") {
+		return "default"
+	}
+	return strings.ToLower(c)
+}
+
+func mapSABPriorityInput(raw string, defaultPrio int) (prio int, paused bool) {
+	if strings.TrimSpace(raw) == "" {
+		return defaultPrio, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return defaultPrio, false
+	}
+	switch {
+	case n == -100:
+		return defaultPrio, false
+	case n == -2 || n == -3:
+		return defaultPrio, true
+	case n <= -1:
+		return -1, false
+	case n >= 1:
+		return 1, false
+	default:
+		return 0, false
+	}
+}
+
+func sabPriorityLabel(p int, state string) string {
+	if state == "held" {
+		return "Paused"
+	}
+	switch {
+	case p < 0:
+		return "Low"
+	case p > 0:
+		return "High"
+	default:
+		return "Normal"
+	}
+}
+
+func (d *daemon) sabAddFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		sabError(w, "POST required")
+		return
+	}
+	file, hdr, err := r.FormFile("name")
+	if err != nil {
+		file, hdr, err = r.FormFile("nzbfile")
+	}
+	if err != nil {
+		sabError(w, "missing NZB file")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxNZBSize+1))
+	if err != nil {
+		sabError(w, "failed reading upload")
+		return
+	}
+	if len(data) > maxNZBSize {
+		sabError(w, errNZBSize.Error())
+		return
+	}
+	cat := normalizeSABCat(sabParam(r, "cat", "category"))
+	_, cfg := d.snapshot()
+	prio, paused := mapSABPriorityInput(sabParam(r, "priority"), cfg.rules(cat).Priority)
+	name := strings.TrimSpace(sabParam(r, "nzbname"))
+	if name == "" && hdr != nil {
+		name = hdr.Filename
+	}
+	pw := sabParam(r, "password")
+	id, err := enqueueBytes(d.db, d.stateDir, name, data, cat, prio, pw, paused)
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	d.wake()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  true,
+		"nzo_ids": []string{fmt.Sprintf("SABnzbd_nzo_%d", id)},
+	})
+}
+
+func (d *daemon) sabAddURL(w http.ResponseWriter, r *http.Request) {
+	rawURL := strings.TrimSpace(sabParam(r, "name", "url"))
+	if rawURL == "" {
+		sabError(w, "missing URL")
+		return
+	}
+	_, cfg := d.snapshot()
+	fetchedName, data, err := fetchNZBURL(r.Context(), rawURL, cfg.AllowPrivateURLs)
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	cat := normalizeSABCat(sabParam(r, "cat", "category"))
+	prio, paused := mapSABPriorityInput(sabParam(r, "priority"), cfg.rules(cat).Priority)
+	name := strings.TrimSpace(sabParam(r, "nzbname"))
+	if name == "" {
+		name = fetchedName
+	}
+	pw := sabParam(r, "password")
+	id, err := enqueueBytes(d.db, d.stateDir, name, data, cat, prio, pw, paused)
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	d.wake()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  true,
+		"nzo_ids": []string{fmt.Sprintf("SABnzbd_nzo_%d", id)},
+	})
+}
+
+func parseNZOList(raw string) ([]int64, error) {
+	var ids []int64
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		id, err := jobID(part)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+func (d *daemon) sabQueue(w http.ResponseWriter, r *http.Request) {
+	name := strings.ToLower(strings.TrimSpace(sabParam(r, "name")))
+	if name != "" {
+		switch name {
+		case "delete":
+			val := strings.TrimSpace(sabParam(r, "value"))
+			if strings.EqualFold(val, "all") {
+				items, err := d.listQueue("")
+				if err != nil {
+					sabError(w, err.Error())
+					return
+				}
+				deleted := []string{}
+				for _, it := range items {
+					if err := d.discardJob(it.ID); err == nil {
+						deleted = append(deleted, it.NZOID)
+					}
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"status": true, "nzo_ids": deleted})
+				return
+			}
+			ids, err := parseNZOList(val)
+			if err != nil || len(ids) == 0 {
+				sabError(w, "invalid value")
+				return
+			}
+			deleted := []string{}
+			for _, id := range ids {
+				if err := d.discardJob(id); err != nil {
+					sabError(w, err.Error())
+					return
+				}
+				deleted = append(deleted, fmt.Sprintf("SABnzbd_nzo_%d", id))
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": true, "nzo_ids": deleted})
+			return
+		case "purge":
+			items, err := d.listQueue("")
+			if err != nil {
+				sabError(w, err.Error())
+				return
+			}
+			for _, it := range items {
+				_ = d.discardJob(it.ID)
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": true})
+			return
+		case "pause":
+			ids, err := parseNZOList(sabParam(r, "value"))
+			if err != nil || len(ids) == 0 {
+				sabError(w, "invalid value")
+				return
+			}
+			affectedIDs := []string{}
+			for _, id := range ids {
+				if err := d.pauseJob(id); err != nil {
+					sabError(w, err.Error())
+					return
+				}
+				affectedIDs = append(affectedIDs, fmt.Sprintf("SABnzbd_nzo_%d", id))
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": true, "nzo_ids": affectedIDs})
+			return
+		case "resume":
+			ids, err := parseNZOList(sabParam(r, "value"))
+			if err != nil || len(ids) == 0 {
+				sabError(w, "invalid value")
+				return
+			}
+			affectedIDs := []string{}
+			for _, id := range ids {
+				if err := d.resumeJob(id); err != nil {
+					sabError(w, err.Error())
+					return
+				}
+				affectedIDs = append(affectedIDs, fmt.Sprintf("SABnzbd_nzo_%d", id))
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": true, "nzo_ids": affectedIDs})
+			return
+		case "priority":
+			d.sabPriority(w, r)
+			return
+		case "switch":
+			d.sabSwitch(w, r)
+			return
+		case "change_cat":
+			d.sabChangeCat(w, r)
+			return
+		case "rename":
+			d.sabRename(w, r)
+			return
+		case "change_opts", "change_script":
+			writeJSON(w, http.StatusOK, map[string]any{"status": true})
+			return
+		default:
+			sabError(w, "unknown queue action")
+			return
+		}
+	}
+
+	cat := sabParam(r, "category", "cat")
+	allItems, err := d.listQueue("")
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	filtered := allItems
+	if cat != "" && cat != "*" {
+		filtered = nil
+		for _, it := range allItems {
+			if strings.EqualFold(it.Category, cat) {
+				filtered = append(filtered, it)
+			}
+		}
+	}
+	if search := strings.ToLower(strings.TrimSpace(sabParam(r, "search"))); search != "" {
+		matched := make([]queueJobView, 0, len(filtered))
+		for _, it := range filtered {
+			if strings.Contains(strings.ToLower(it.Name), search) {
+				matched = append(matched, it)
+			}
+		}
+		filtered = matched
+	}
+	totalAll := len(allItems)
+	totalMatched := len(filtered)
+	start, _ := strconv.Atoi(sabParam(r, "start"))
+	limit, _ := strconv.Atoi(sabParam(r, "limit"))
+	if start < 0 {
+		start = 0
+	}
+	if start > len(filtered) {
+		start = len(filtered)
+	}
+	paged := filtered[start:]
+	if limit > 0 && limit < len(paged) {
+		paged = paged[:limit]
+	}
+
+	var totalBytes, leftBytes int64
+	for _, it := range filtered {
+		totalBytes += it.Bytes
+		leftBytes += it.RemainingBytes
+	}
+
+	paused, pauseUntil := getGlobalPause(d.db)
+	snap := d.tracker.snapshot()
+	_, cfg := d.snapshot()
+	_, warnings, _, _, _ := d.buildDiskReport()
+
+	slots := make([]map[string]any, 0, len(paged))
+	for i, it := range paged {
+		labels := []string{}
+		if it.State == "held" {
+			labels = append(labels, "PAUSED")
+			if strings.Contains(it.Reason, "repeat-failure cap") {
+				labels = append(labels, "DUPLICATE")
+			}
+		}
+		slots = append(slots, map[string]any{
+			"nzo_id":     it.NZOID,
+			"filename":   cleanDisplayTitle(it.Name),
+			"cat":        it.Category,
+			"status":     it.SABStatus,
+			"index":      start + i,
+			"timeleft":   formatSABTimeLeft(it.ETASeconds),
+			"mb":         fmt.Sprintf("%.2f", float64(it.Bytes)/(1024*1024)),
+			"mbleft":     fmt.Sprintf("%.2f", float64(it.RemainingBytes)/(1024*1024)),
+			"percentage": strconv.Itoa(it.Percentage),
+			"priority":   sabPriorityLabel(it.Priority, it.State),
+			"size":       formatSABSize(it.Bytes),
+			"sizeleft":   formatSABSize(it.RemainingBytes),
+			"eta":        "unknown",
+			"avg_age":    "0d",
+			"missing":    0,
+			"unpackopts": "3",
+			"script":     "None",
+			"labels":     labels,
+		})
+	}
+
+	statusStr := "Idle"
+	if paused {
+		statusStr = "Paused"
+	} else if snap.ActiveJob != 0 || len(allItems) > 0 {
+		statusStr = "Downloading"
+	}
+	var queueETA int64
+	if snap.SpeedBPS > 0 && leftBytes > 0 {
+		queueETA = int64(float64(leftBytes) / snap.SpeedBPS)
+	}
+	disk1, total1 := d.pathDiskGB(d.downloadDirPath())
+	disk2, total2 := d.pathDiskGB(d.completeDirPath())
+	pauseInt := "0"
+	if paused && pauseUntil > 0 {
+		rem := max(int64(0), pauseUntil-time.Now().Unix())
+		pauseInt = fmt.Sprintf("%d:%02d", rem/60, rem%60)
+	}
+	speedLimitAbs := ""
+	speedLimitPct := "0"
+	if cfg.RateLimit > 0 {
+		speedLimitAbs = strconv.FormatInt(cfg.RateLimit, 10)
+		speedLimitPct = "100"
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"queue": map[string]any{
+			"status":          statusStr,
+			"paused":          paused,
+			"my_home":         d.completeDirPath(),
+			"speedlimit":      speedLimitPct,
+			"speedlimit_abs":  speedLimitAbs,
+			"speed":           formatSABSpeed(snap.SpeedBPS),
+			"kbpersec":        fmt.Sprintf("%.2f", snap.SpeedBPS/1024.0),
+			"size":            formatSABSize(totalBytes),
+			"sizeleft":        formatSABSize(leftBytes),
+			"mb":              fmt.Sprintf("%.2f", float64(totalBytes)/(1024*1024)),
+			"mbleft":          fmt.Sprintf("%.2f", float64(leftBytes)/(1024*1024)),
+			"noofslots":       totalMatched,
+			"noofslots_total": totalAll,
+			"start":           start,
+			"limit":           limit,
+			"finish":          start + len(slots),
+			"timeleft":        formatSABTimeLeft(queueETA),
+			"diskspace1":      fmt.Sprintf("%.2f", disk1),
+			"diskspace2":      fmt.Sprintf("%.2f", disk2),
+			"diskspacetotal1": fmt.Sprintf("%.2f", total1),
+			"diskspacetotal2": fmt.Sprintf("%.2f", total2),
+			"have_warnings":   strconv.Itoa(len(warnings)),
+			"pause_int":       pauseInt,
+			"version":         sabVersion,
+			"categories":      d.sabCategoryNames(),
+			"slots":           slots,
+		},
+	})
+}
+
+func (d *daemon) sabSwitch(w http.ResponseWriter, r *http.Request) {
+	id, err := jobID(sabParam(r, "value"))
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	v2 := strings.TrimSpace(sabParam(r, "value2"))
+	var targetIdx int
+	if strings.HasPrefix(v2, "SABnzbd_nzo_") {
+		targetID, err := jobID(v2)
+		if err != nil {
+			sabError(w, err.Error())
+			return
+		}
+		items, err := d.listQueue("")
+		if err != nil {
+			sabError(w, err.Error())
+			return
+		}
+		found := false
+		for _, it := range items {
+			if it.ID == targetID {
+				targetIdx = it.Index
+				found = true
+				break
+			}
+		}
+		if !found {
+			sabError(w, "target job not found")
+			return
+		}
+	} else {
+		n, err := strconv.Atoi(v2)
+		if err != nil {
+			sabError(w, "invalid target index")
+			return
+		}
+		targetIdx = n
+	}
+	idx, prio, err := reorderJob(d.db, id, targetIdx)
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": true,
+		"result": map[string]any{"position": idx, "priority": prio},
+	})
+}
+
+func (d *daemon) sabChangeCat(w http.ResponseWriter, r *http.Request) {
+	ids, err := parseNZOList(sabParam(r, "value"))
+	if err != nil || len(ids) == 0 {
+		sabError(w, "invalid value")
+		return
+	}
+	cat := normalizeSABCat(sabParam(r, "value2"))
+	for _, id := range ids {
+		if err := changeCategory(d.db, id, cat); err != nil {
+			sabError(w, err.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": true})
+}
+
+func (d *daemon) sabPriority(w http.ResponseWriter, r *http.Request) {
+	ids, err := parseNZOList(sabParam(r, "value"))
+	if err != nil || len(ids) == 0 {
+		sabError(w, "invalid value")
+		return
+	}
+	prio, paused := mapSABPriorityInput(sabParam(r, "value2"), 0)
+	for _, id := range ids {
+		if paused {
+			if err := d.pauseJob(id); err != nil {
+				sabError(w, err.Error())
+				return
+			}
+		} else {
+			if err := setPriority(d.db, strconv.FormatInt(id, 10), strconv.Itoa(prio)); err != nil {
+				sabError(w, err.Error())
+				return
+			}
+		}
+	}
+	pos := 0
+	if items, err := d.listQueue(""); err == nil {
+		for _, it := range items {
+			if it.ID == ids[0] {
+				pos = it.Index
+				break
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": true, "position": pos})
+}
+
+func (d *daemon) sabRename(w http.ResponseWriter, r *http.Request) {
+	id, err := jobID(sabParam(r, "value"))
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	if err := renameJob(d.db, id, sabParam(r, "value2"), sabParam(r, "value3")); err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": true})
+}
+
+func (d *daemon) sabHistory(w http.ResponseWriter, r *http.Request) {
+	name := strings.ToLower(strings.TrimSpace(sabParam(r, "name")))
+	if name != "" {
+		switch name {
+		case "delete", "purge":
+			delFiles := sabParam(r, "del_files") == "1" || strings.EqualFold(sabParam(r, "del_files"), "true")
+			val := strings.TrimSpace(sabParam(r, "value"))
+			if name == "purge" || strings.EqualFold(val, "all") || strings.EqualFold(val, "failed") {
+				failedOnly := strings.EqualFold(val, "failed") || sabParam(r, "failed_only") == "1"
+				items, err := d.listHistory("", "", failedOnly, nil)
+				if err != nil {
+					sabError(w, err.Error())
+					return
+				}
+				ids := []string{}
+				for _, it := range items {
+					if err := deleteHistory(d.db, it.ID, delFiles); err == nil {
+						ids = append(ids, it.NZOID)
+					}
+				}
+				if delFiles {
+					d.wakeCleanup()
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"status": true, "nzo_ids": ids})
+				return
+			}
+			ids, err := parseNZOList(val)
+			if err != nil || len(ids) == 0 {
+				sabError(w, "invalid value")
+				return
+			}
+			outIDs := []string{}
+			for _, id := range ids {
+				if err := deleteHistory(d.db, id, delFiles); err != nil {
+					sabError(w, err.Error())
+					return
+				}
+				outIDs = append(outIDs, fmt.Sprintf("SABnzbd_nzo_%d", id))
+			}
+			if delFiles {
+				d.wakeCleanup()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": true, "nzo_ids": outIDs})
+			return
+		default:
+			sabError(w, "unknown history action")
+			return
+		}
+	}
+
+	cat := sabParam(r, "category", "cat")
+	failedOnly := sabParam(r, "failed_only") == "1" || strings.EqualFold(sabParam(r, "failed_only"), "true")
+	var idsFilter []int64
+	if rawIDs := sabParam(r, "nzo_ids"); rawIDs != "" {
+		var err error
+		idsFilter, err = parseNZOList(rawIDs)
+		if err != nil {
+			sabError(w, "invalid nzo_ids")
+			return
+		}
+	}
+	all, err := d.listHistory(cat, "", failedOnly, idsFilter)
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	if search := strings.ToLower(strings.TrimSpace(sabParam(r, "search"))); search != "" {
+		matched := make([]historyJobView, 0, len(all))
+		for _, it := range all {
+			if strings.Contains(strings.ToLower(it.Name), search) {
+				matched = append(matched, it)
+			}
+		}
+		all = matched
+	}
+	total := len(all)
+	start, _ := strconv.Atoi(sabParam(r, "start"))
+	limit, _ := strconv.Atoi(sabParam(r, "limit"))
+	if start < 0 {
+		start = 0
+	}
+	if start > len(all) {
+		start = len(all)
+	}
+	paged := all[start:]
+	if limit > 0 && limit < len(paged) {
+		paged = paged[:limit]
+	}
+
+	slots := make([]map[string]any, 0, len(paged))
+	for _, it := range paged {
+		title := cleanDisplayTitle(it.Name)
+		failMsg := ""
+		if it.State == "failed" {
+			failMsg = it.Reason
+		}
+		retryFlag := 0
+		if it.CanRetry {
+			retryFlag = 1
+		}
+		stages := make([]map[string]any, 0, len(it.StageLog))
+		for _, st := range it.StageLog {
+			stages = append(stages, map[string]any{
+				"name":    st.Stage,
+				"actions": []string{st.Message},
+			})
+		}
+		slots = append(slots, map[string]any{
+			"nzo_id":        it.NZOID,
+			"name":          title,
+			"nzb_name":      title + ".nzb",
+			"category":      it.Category,
+			"status":        it.SABStatus,
+			"bytes":         it.Bytes,
+			"size":          formatSABSize(it.Bytes),
+			"download_time": it.DownloadSeconds,
+			"postproc_time": it.PostprocSeconds,
+			"completed":     it.CompletedAt,
+			"storage":       it.Storage,
+			"path":          it.Storage,
+			"fail_message":  failMsg,
+			"retry":         retryFlag,
+			"loaded":        false,
+			"action_line":   "",
+			"stage_log":     stages,
+		})
+	}
+
+	stats, _ := d.buildProviderStats()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"history": map[string]any{
+			"noofslots":  total,
+			"ppslots":    0,
+			"day_size":   formatSABSize(stats.Day),
+			"week_size":  formatSABSize(stats.Week),
+			"month_size": formatSABSize(stats.Month),
+			"total_size": formatSABSize(stats.Total),
+			"version":    sabVersion,
+			"slots":      slots,
+		},
+	})
+}
+
+func (d *daemon) sabRetry(w http.ResponseWriter, r *http.Request) {
+	val := strings.TrimSpace(sabParam(r, "value"))
+	id, err := jobID(val)
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	pw := sabParam(r, "password")
+	if err := retryWithPassword(d.db, strconv.FormatInt(id, 10), pw); err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	d.wake()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": true,
+		"nzo_id": fmt.Sprintf("SABnzbd_nzo_%d", id),
+	})
+}
+
+func (d *daemon) sabRetryAll(w http.ResponseWriter, r *http.Request) {
+	items, err := d.listHistory("", "", true, nil)
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	for _, it := range items {
+		if it.CanRetry {
+			_ = retryWithPassword(d.db, strconv.FormatInt(it.ID, 10), "")
+		}
+	}
+	d.wake()
+	writeJSON(w, http.StatusOK, map[string]any{"status": true})
+}
+
+func (d *daemon) sabCategoryNames() []string {
+	_, cfg := d.snapshot()
+	seen := map[string]bool{"*": true}
+	for cat := range cfg.roots {
+		seen[cat] = true
+	}
+	for cat := range cfg.Categories {
+		seen[cat] = true
+	}
+	out := make([]string, 0, len(seen))
+	for c := range seen {
+		out = append(out, c)
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		if a == "*" {
+			return -1
+		}
+		if b == "*" {
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	return out
+}
+
+func (d *daemon) sabGetCats(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"categories": d.sabCategoryNames()})
+}
+
+func (d *daemon) sabGetConfig(w http.ResponseWriter, r *http.Request) {
+	_, cfg := d.snapshot()
+	completeDir := d.completeDirPath()
+
+	// Always expose "*" first (mapping to default), then every bound or
+	// configured category. No category directory may ever end with "*".
+	catNames := []string{}
+	seen := map[string]bool{}
+	for cat := range cfg.roots {
+		if !seen[cat] {
+			seen[cat] = true
+			catNames = append(catNames, cat)
+		}
+	}
+	for cat := range cfg.Categories {
+		if !seen[cat] {
+			seen[cat] = true
+			catNames = append(catNames, cat)
+		}
+	}
+	slices.Sort(catNames)
+
+	cats := []map[string]any{
+		{
+			"name":     "*",
+			"order":    0,
+			"pp":       "3",
+			"script":   "None",
+			"dir":      "",
+			"newzbin":  "",
+			"priority": 0,
+		},
+	}
+	for i, name := range catNames {
+		dir := ""
+		if dest := cfg.roots[name]; dest != nil && dest.out != nil {
+			dir = strings.TrimRight(dest.out.path, "*")
+		}
+		pol := cfg.rules(name)
+		cats = append(cats, map[string]any{
+			"name":     name,
+			"order":    i + 1,
+			"pp":       "3",
+			"script":   "None",
+			"dir":      dir,
+			"newzbin":  "",
+			"priority": pol.Priority,
+		})
+	}
+
+	bwMax := ""
+	if cfg.RateLimit > 0 {
+		bwMax = strconv.FormatInt(cfg.RateLimit, 10)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config": map[string]any{
+			"misc": map[string]any{
+				"complete_dir":             completeDir,
+				"download_dir":             d.downloadDirPath(),
+				"tv_categories":            []string{},
+				"movie_categories":         []string{},
+				"date_categories":          []string{},
+				"enable_tv_sorting":        false,
+				"enable_movie_sorting":     false,
+				"enable_date_sorting":      false,
+				"pre_check":                cfg.Precheck,
+				"history_retention":        "0",
+				"history_retention_option": "all",
+				"history_retention_number": 0,
+				"bandwidth_max":            bwMax,
+				"bandwidth_perc":           100,
+			},
+			"categories": cats,
+			"sorters":    []any{},
+		},
+	})
+}
+
+func (d *daemon) sabFullStatus(w http.ResponseWriter, r *http.Request) {
+	_, cfg := d.snapshot()
+	paused, _ := getGlobalPause(d.db)
+	snap := d.tracker.snapshot()
+	_, warnings, _, _, _ := d.buildDiskReport()
+	disk1, total1 := d.pathDiskGB(d.downloadDirPath())
+	disk2, total2 := d.pathDiskGB(d.completeDirPath())
+	completeDir := d.completeDirPath()
+
+	sabWarns := make([]map[string]any, 0, len(warnings))
+	for _, wn := range warnings {
+		sabWarns = append(sabWarns, map[string]any{
+			"type": wn.Level,
+			"text": wn.Message,
+			"time": wn.Time,
+		})
+	}
+	servers := make([]map[string]any, 0, len(cfg.Servers))
+	for i, s := range cfg.Servers {
+		servers = append(servers, map[string]any{
+			"servername":     s.label(i),
+			"serveractive":   s.isEnabled(),
+			"serveroptional": s.Backup,
+			"servertotalconn": max(1, s.Connections),
+		})
+	}
+
+	speedLimitAbs := ""
+	speedLimitPct := "0"
+	if cfg.RateLimit > 0 {
+		speedLimitAbs = strconv.FormatInt(cfg.RateLimit, 10)
+		speedLimitPct = "100"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": map[string]any{
+			"completedir":     completeDir,
+			"complete_dir":    completeDir,
+			"download_dir":    d.downloadDirPath(),
+			"paused":          paused,
+			"paused_all":      paused,
+			"version":         sabVersion,
+			"uptime":          formatUptime(snap.UptimeSeconds),
+			"diskspace1":      fmt.Sprintf("%.2f", disk1),
+			"diskspace2":      fmt.Sprintf("%.2f", disk2),
+			"diskspacetotal1": fmt.Sprintf("%.2f", total1),
+			"diskspacetotal2": fmt.Sprintf("%.2f", total2),
+			"kbpersec":        fmt.Sprintf("%.2f", snap.SpeedBPS/1024.0),
+			"speedlimit":      speedLimitPct,
+			"speedlimit_abs":  speedLimitAbs,
+			"have_warnings":   strconv.Itoa(len(warnings)),
+			"warnings":        sabWarns,
+			"servers":         servers,
+		},
+	})
+}
+
+func (d *daemon) sabWarnings(w http.ResponseWriter, r *http.Request) {
+	if strings.EqualFold(sabParam(r, "name"), "clear") {
+		writeJSON(w, http.StatusOK, map[string]any{"status": true})
+		return
+	}
+	_, warnings, _, _, err := d.buildDiskReport()
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(warnings))
+	for _, wn := range warnings {
+		out = append(out, map[string]any{
+			"type": wn.Level,
+			"text": wn.Message,
+			"time": wn.Time,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"warnings": out})
+}
+
+func (d *daemon) sabServerStats(w http.ResponseWriter, r *http.Request) {
+	stats, err := d.buildProviderStats()
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	servers := make(map[string]any, len(stats.Servers))
+	for name, s := range stats.Servers {
+		servers[name] = map[string]any{
+			"day":     s.Day,
+			"week":    s.Week,
+			"month":   s.Month,
+			"total":   s.Total,
+			"daily":   s.Daily,
+			"missing": s.Missing,
+			"errors":  s.Errors,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"day":     stats.Day,
+		"week":    stats.Week,
+		"month":   stats.Month,
+		"total":   stats.Total,
+		"servers": servers,
+	})
+}
+
+func (d *daemon) sabGetFiles(w http.ResponseWriter, r *http.Request) {
+	id, err := jobID(sabParam(r, "value"))
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	var data []byte
+	var attempt int64
+	if err := d.db.QueryRow("SELECT attempt, nzb FROM jobs WHERE id=?", id).Scan(&attempt, &data); err != nil {
+		sabError(w, "job not found")
+		return
+	}
+	n, err := parseNZB(data)
+	if err != nil {
+		sabError(w, "NZB unavailable")
+		return
+	}
+	completeMap := map[int]bool{}
+	rows, err := d.db.Query("SELECT idx, complete FROM files WHERE attempt=? AND idx<? AND disposed_at IS NULL", attempt, derivedBase)
+	if err == nil {
+		for rows.Next() {
+			var idx int
+			var comp bool
+			if rows.Scan(&idx, &comp) == nil {
+				completeMap[idx] = comp
+			}
+		}
+		rows.Close()
+	}
+	files := make([]map[string]any, 0, len(n.Files))
+	for i, f := range n.Files {
+		var total int64
+		for _, s := range f.Segments {
+			total += s.Bytes
+		}
+		left := total
+		status := "queued"
+		if completeMap[i] {
+			left = 0
+			status = "finished"
+		}
+		fname := subjectName(f.Subject)
+		if fname == "" {
+			fname = fmt.Sprintf("file-%03d", i+1)
+		}
+		fname = cleanJobName(fname)
+		files = append(files, map[string]any{
+			"nzf_id":   fmt.Sprintf("SABnzbd_nzf_%d_%d", id, i),
+			"filename": fname,
+			"bytes":    total,
+			"mb":       fmt.Sprintf("%.2f", float64(total)/(1024*1024)),
+			"mbleft":   fmt.Sprintf("%.2f", float64(left)/(1024*1024)),
+			"status":   status,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+}
+
+func (d *daemon) sabConfigAction(w http.ResponseWriter, r *http.Request) {
+	name := strings.ToLower(strings.TrimSpace(sabParam(r, "name")))
+	val := strings.TrimSpace(sabParam(r, "value"))
+	switch name {
+	case "set_pause":
+		mins, err := strconv.Atoi(val)
+		if err != nil || mins < 0 || mins > 10080 {
+			sabError(w, "invalid pause minutes")
+			return
+		}
+		if err := setGlobalPause(d.db, mins > 0, mins); err != nil {
+			sabError(w, err.Error())
+			return
+		}
+		d.wake()
+		writeJSON(w, http.StatusOK, map[string]any{"status": true})
+	case "speedlimit":
+		bps, err := parseSpeedValue(val)
+		if err != nil || bps < 0 {
+			sabError(w, "invalid speedlimit")
+			return
+		}
+		if err := d.updateConfig(func(c *config) error {
+			c.RateLimit = bps
+			return nil
+		}); err != nil {
+			sabError(w, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": true})
+	default:
+		sabError(w, "unsupported config action")
+	}
+}
+
+func (d *daemon) pathDiskGB(p string) (availGB, totalGB float64) {
+	if p == "" {
+		return 0, 0
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs(p, &st); err != nil || st.Frsize <= 0 {
+		return 0, 0
+	}
+	const gb = 1024.0 * 1024.0 * 1024.0
+	avail := float64(st.Bavail) * float64(st.Frsize) / gb
+	total := float64(st.Blocks) * float64(st.Frsize) / gb
+	if math.IsNaN(avail) || math.IsInf(avail, 0) {
+		return 0, 0
+	}
+	return avail, total
+}
+
+func formatSABTimeLeft(secs int64) string {
+	if secs < 0 {
+		secs = 0
+	}
+	h := secs / 3600
+	m := (secs % 3600) / 60
+	s := secs % 60
+	return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+}
+
+func formatSABSize(bytes int64) string {
+	if bytes <= 0 {
+		return "0 B"
+	}
+	const (
+		kb = 1024.0
+		mb = kb * 1024.0
+		gb = mb * 1024.0
+		tb = gb * 1024.0
+	)
+	b := float64(bytes)
+	switch {
+	case b >= tb:
+		return fmt.Sprintf("%.2f TB", b/tb)
+	case b >= gb:
+		return fmt.Sprintf("%.2f GB", b/gb)
+	case b >= mb:
+		return fmt.Sprintf("%.1f MB", b/mb)
+	case b >= kb:
+		return fmt.Sprintf("%.1f KB", b/kb)
+	default:
+		return fmt.Sprintf("%d B", bytes)
+	}
+}
+
+func formatSABSpeed(bps float64) string {
+	if bps <= 0 {
+		return "0 "
+	}
+	if bps >= 1024*1024 {
+		return fmt.Sprintf("%.1f M", bps/(1024*1024))
+	}
+	if bps >= 1024 {
+		return fmt.Sprintf("%.1f K", bps/1024)
+	}
+	return fmt.Sprintf("%.0f B", bps)
+}
+
+func formatUptime(secs int64) string {
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	d := secs / 86400
+	h := (secs % 86400) / 3600
+	m := (secs % 3600) / 60
+	if d > 0 {
+		return fmt.Sprintf("%dd %dh %dm", d, h, m)
+	}
+	if h > 0 {
+		return fmt.Sprintf("%dh %dm", h, m)
+	}
+	return fmt.Sprintf("%dm", m)
+}

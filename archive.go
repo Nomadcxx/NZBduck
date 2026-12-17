@@ -1,0 +1,201 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+var archiveName = regexp.MustCompile(`(?i)\.(rar|r\d\d|7z|zip|tar|gz|bz2|xz|7z\.\d{3}|zip\.\d{3})$`)
+var continuation = regexp.MustCompile(`(?i)\.(?:part(\d+)\.rar|r\d\d|(?:7z|zip)\.(\d{3}))$`)
+
+type member struct {
+	name      string
+	size      int64
+	encrypted bool
+}
+
+func members(list string, rar bool) ([]member, error) {
+	var result []member
+	var total int64
+	count := 0
+	for _, record := range strings.Split(strings.ReplaceAll(list, "\r\n", "\n"), "\n\n") {
+		if rar && !strings.HasPrefix(strings.TrimSpace(record), "Name: ") {
+			continue
+		}
+		fields := map[string]string{}
+		for _, line := range strings.Split(record, "\n") {
+			if line == "" || strings.HasPrefix(line, "Enter password") {
+				continue
+			}
+			sep := " = "
+			if rar {
+				sep = ": "
+				line = strings.TrimLeft(line, " ")
+			}
+			k, v, ok := strings.Cut(line, sep)
+			if !ok {
+				return nil, failure{"malformed archive listing"}
+			}
+			if _, dup := fields[k]; dup {
+				return nil, failure{"ambiguous archive listing"}
+			}
+			fields[k] = v
+		}
+		name := fields["Path"]
+		folder := fields["Folder"] == "+" || strings.HasPrefix(fields["Attributes"], "D")
+		if rar {
+			name = fields["Name"]
+			if name == "" {
+				continue
+			}
+			folder = fields["Type"] == "Directory"
+			if !folder && fields["Type"] != "File" {
+				return nil, failure{"archive links or special files forbidden"}
+			}
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		count++
+		if count > maxEntries {
+			return nil, failure{"archive file count limit exceeded"}
+		}
+		name = strings.ReplaceAll(name, "\\", "/")
+		name = strings.TrimSuffix(name, "/")
+		components := strings.Split(name, "/")
+		if len(components) > 32 {
+			return nil, failure{"archive path nesting limit exceeded"}
+		}
+		for _, component := range components {
+			if !validName(component) || strings.ContainsAny(component, "*?") {
+				return nil, failure{"unsafe archive path"}
+			}
+		}
+		if fields["Symbolic Link"] != "" || fields["Hard Link"] != "" || fields["Alternate Stream"] == "+" || fields["Anti"] == "+" {
+			return nil, failure{"archive links or special files forbidden"}
+		}
+		for _, attr := range strings.Fields(fields["Attributes"]) {
+			if (len(attr) >= 10 && attr[0] != '-' && attr[0] != 'd') || (len(attr) < 10 && strings.ContainsRune(attr, 'L')) {
+				return nil, failure{"archive links or special files forbidden"}
+			}
+		}
+		for _, attr := range strings.Fields(fields["Mode"]) {
+			if len(attr) >= 10 && attr[0] != '-' && attr[0] != 'd' {
+				return nil, failure{"archive links or special files forbidden"}
+			}
+		}
+		if folder {
+			continue
+		}
+		size, err := strconv.ParseInt(fields["Size"], 10, 64)
+		if err != nil || size < 0 || size > maxExpanded-total {
+			return nil, failure{"archive expansion limit exceeded"}
+		}
+		total += size
+		result = append(result, member{name, size, fields["Encrypted"] == "+" || strings.Contains(strings.ToLower(fields["Flags"]), "encrypted")})
+	}
+	if len(result) == 0 {
+		return nil, failure{"empty archive"}
+	}
+	return result, nil
+}
+
+func (p *processing) unpack(files []payload, depth int) ([]payload, error) {
+	seen := map[string]bool{}
+	for _, f := range files {
+		if seen[f.name] {
+			return nil, failure{"duplicate input filename"}
+		}
+		seen[f.name] = true
+	}
+	result := append([]payload(nil), files...)
+	for _, archive := range files {
+		if !archiveName.MatchString(archive.name) {
+			continue
+		}
+		if m := continuation.FindStringSubmatch(archive.name); m != nil && strings.TrimLeft(m[1]+m[2], "0") != "1" {
+			continue
+		}
+		if depth >= maxDepth {
+			return nil, failure{"nested archive limit exceeded"}
+		}
+		rar := strings.EqualFold(path.Ext(archive.name), ".rar")
+		tool := findTool("unrar")
+		if !rar || tool == "" {
+			rar = false
+			tool = findTool("7zz", "7z", "7za")
+		}
+		input := p.password + "\n"
+		list := []string{"l", "-slt", "-ba", "-bd", "--", archive.name}
+		extract := []string{"x", "-so", "-spd", "-bd", "-y", "--", archive.name}
+		if rar {
+			list = []string{"lt", "-cfg-", "-c-", "-@-", archive.name}
+			extract = []string{"p", "-inul", "-cfg-", "-@-", archive.name}
+		}
+		var buf bytes.Buffer
+		_, code, err := p.tool(tool, list, files, input, &limitedOutput{w: &buf, left: 8 << 20}, 0)
+		if err != nil {
+			return nil, err
+		}
+		if code != 0 {
+			if code == 11 || strings.Contains(strings.ToLower(buf.String()), "password") {
+				return nil, errPassword
+			}
+			return nil, failure{"archive listing failed, damaged or unsupported archive"}
+		}
+		entries, err := members(buf.String(), rar)
+		if err != nil {
+			return nil, err
+		}
+		var total int64
+		if len(entries) > maxEntries-p.count {
+			return nil, failure{"archive file count limit exceeded"}
+		}
+		for _, entry := range entries {
+			if entry.encrypted && p.password == "" {
+				return nil, errPassword
+			}
+			total = capped(total, p.round(entry.size))
+		}
+		if total > maxExpanded-p.expanded {
+			return nil, failure{"archive expansion limit exceeded"}
+		}
+		p.remaining = total
+		p.copyBytes = capped(p.copyBytes, total)
+		if err = p.budget("extracting", total, p.copyBytes); err != nil {
+			return nil, err
+		}
+		var children []payload
+		for _, entry := range entries {
+			// Flatten validated member paths. classify refuses basename collisions.
+			child, err := p.store(path.Base(entry.name), entry.size, "extracting", func(dst *os.File) error {
+				stream := &limitedOutput{w: dst, left: entry.size}
+				_, code, err := p.tool(tool, append(extract, entry.name), files, input, stream, 0)
+				if err != nil {
+					return err
+				}
+				if code == 11 || code != 0 && entry.encrypted {
+					return errPassword
+				}
+				if code != 0 || stream.left != 0 {
+					return failure{"archive extraction failed or member size mismatch"}
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			children = append(children, child)
+		}
+		nested, err := p.unpack(children, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, nested...)
+	}
+	return result, nil
+}

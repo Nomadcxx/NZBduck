@@ -1,0 +1,319 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/javi11/nntppool/v5"
+)
+
+var (
+	errCoverage = errors.New("article unavailable, repair coverage unknown")
+	volumeName  = regexp.MustCompile(`(?i)\.vol\d+\+(\d+)\.par2$`)
+)
+
+// subjectName returns the quoted file name that posters put in subjects.
+func subjectName(subject string) string {
+	_, rest, ok := strings.Cut(subject, `"`)
+	name, _, closed := strings.Cut(rest, `"`)
+	if !ok || !closed {
+		return ""
+	}
+	return name
+}
+
+type par2File struct {
+	digest [16]byte
+	name   string
+	size   int64
+}
+
+// parsePAR2 reads the slice size and the recovery set's files from an index
+// file, and counts the recovery slices it carries for any set. Any damaged or
+// unexpected packet makes the whole index unusable.
+func parsePAR2(data []byte) (int64, []par2File, int64, error) {
+	type desc struct {
+		digest [16]byte
+		set    [16]byte
+		name   string
+		size   uint64
+	}
+	descs := map[[16]byte]desc{}
+	var set [16]byte
+	var slice uint64
+	var ids [][16]byte
+	var recovery int64
+	found := false
+	for len(data) > 0 {
+		if len(data) < 64 || string(data[:8]) != "PAR2\x00PKT" {
+			return 0, nil, 0, errors.New("not a PAR2 packet")
+		}
+		n := binary.LittleEndian.Uint64(data[8:])
+		if n < 64 || n%4 != 0 || n > uint64(len(data)) {
+			return 0, nil, 0, errors.New("bad PAR2 packet length")
+		}
+		p := data[:n]
+		data = data[n:]
+		if md5.Sum(p[32:]) != [16]byte(p[16:32]) {
+			return 0, nil, 0, errors.New("PAR2 packet checksum mismatch")
+		}
+		body := p[64:]
+		switch string(p[48:64]) {
+		case "PAR 2.0\x00Main\x00\x00\x00\x00":
+			if found || len(body) < 12 || md5.Sum(body) != [16]byte(p[32:48]) {
+				return 0, nil, 0, errors.New("bad PAR2 main packet")
+			}
+			found, set, slice = true, [16]byte(p[32:48]), binary.LittleEndian.Uint64(body)
+			count := binary.LittleEndian.Uint32(body[8:])
+			if uint64(len(body)-12) < 16*uint64(count) {
+				return 0, nil, 0, errors.New("bad PAR2 main packet")
+			}
+			for i := range uint64(count) {
+				ids = append(ids, [16]byte(body[12+16*i:]))
+			}
+		case "PAR 2.0\x00FileDesc":
+			if len(body) < 56 {
+				return 0, nil, 0, errors.New("bad PAR2 file description")
+			}
+			descs[[16]byte(body)] = desc{[16]byte(body[16:32]), [16]byte(p[32:48]), string(bytes.TrimRight(body[56:], "\x00")), binary.LittleEndian.Uint64(body[48:])}
+		case "PAR 2.0\x00RecvSlic":
+			recovery++
+		}
+	}
+	if !found || slice == 0 || slice%4 != 0 || slice > math.MaxInt64/2 || len(ids) == 0 {
+		return 0, nil, 0, errors.New("PAR2 index lacks a usable main packet")
+	}
+	files := make([]par2File, 0, len(ids))
+	for _, id := range ids {
+		d, ok := descs[id]
+		if !ok || d.set != set || d.name == "" || d.size == 0 || d.size > math.MaxInt64 {
+			return 0, nil, 0, errors.New("PAR2 index lacks a file description")
+		}
+		files = append(files, par2File{d.digest, d.name, int64(d.size)})
+	}
+	return int64(slice), files, recovery, nil
+}
+
+// health explains the pre-check's missing articles. It returns a failure
+// when a PAR2 set provably cannot repair its files, and otherwise an error
+// that holds the job: unknown coverage proves nothing.
+//
+// Damage counts the distinct slices that missing parts overlap. One fetched
+// article per damaged file gives its part size, which must agree with the
+// PAR2 length and the NZB's part count. Recovery is an upper bound. Every
+// file that might be a volume of the set counts, damaged or not, as the
+// larger of the blocks its name claims and the slices its NZB bytes could
+// hold. NZB byte counts cover the decoded data, as yEnc article sizes do.
+func health(ctx context.Context, c *nntppool.Client, n *nzb, missing map[string]bool) error {
+	names := make([]string, len(n.Files))
+	byName := map[string]int{}
+	for i, f := range n.Files {
+		names[i] = subjectName(f.Subject)
+		if _, dup := byName[names[i]]; dup {
+			byName[names[i]] = -1
+		} else {
+			byName[names[i]] = i
+		}
+	}
+	type set struct {
+		base  string
+		slice int64
+		files []par2File
+	}
+	// A file that parses as an index counts toward recovery only by the
+	// recovery slices it carries. Any other file might be a volume.
+	var sets []set
+	var carried int64
+	index := map[int]bool{}
+	for i, name := range names {
+		if !strings.HasSuffix(strings.ToLower(name), ".par2") || volumeName.MatchString(name) {
+			continue
+		}
+		data, err := fetchFile(ctx, c, n.Files[i].Segments, missing)
+		if err != nil {
+			continue
+		}
+		if slice, files, recovery, err := parsePAR2(data); err == nil {
+			sets = append(sets, set{name[:len(name)-len(".par2")], slice, files})
+			index[i], carried = true, capped(carried, recovery)
+		}
+	}
+	source, bases := map[string]bool{}, map[string]bool{}
+	for _, s := range sets {
+		bases[s.base] = true
+		for _, f := range s.files {
+			source[f.name] = true
+		}
+	}
+
+	// explained marks damaged files that a set with known coverage owns.
+	explained := map[int]bool{}
+	var damage, recovery int64
+	for _, s := range sets {
+		r := carried
+		for i, f := range n.Files {
+			if source[names[i]] || index[i] {
+				continue
+			}
+			base, claimed := volume(names[i])
+			if base != "" && base != s.base && bases[base] {
+				continue // Another set's volume.
+			}
+			var size int64
+			for _, seg := range f.Segments {
+				size += seg.Bytes
+			}
+			r = capped(r, max(claimed, size/(s.slice+68)))
+		}
+		// A set file the NZB lacks by name could only add damage. If it
+		// hides under another name, that file already counts as recovery.
+		var d int64
+		known := true
+		members := map[string]bool{}
+		for _, f := range s.files {
+			members[f.name] = true
+			i, ok := byName[f.name]
+			if !ok || i < 0 {
+				continue
+			}
+			lost, ok := damaged(ctx, c, n.Files[i].Segments, f.size, s.slice, missing)
+			if !ok {
+				known = false
+				break
+			}
+			if d += lost; d > r {
+				return failure{fmt.Sprintf("PAR2 repair impossible: %d damaged slices, at most %d recovery slices", d, r)}
+			}
+		}
+		if !known {
+			continue
+		}
+		damage, recovery = capped(damage, d), capped(recovery, r)
+		for i, name := range names {
+			if base, _ := volume(name); members[name] || base == s.base {
+				explained[i] = true
+			}
+		}
+	}
+	for i, f := range n.Files {
+		if index[i] || explained[i] {
+			continue
+		}
+		for _, seg := range f.Segments {
+			if missing[seg.ID] {
+				return errCoverage
+			}
+		}
+	}
+	return repairCandidate{damage, recovery}
+}
+
+type repairCandidate struct{ damage, recovery int64 }
+
+func (r repairCandidate) Error() string {
+	return fmt.Sprintf("article unavailable, PAR2 may repair %d damaged slices with up to %d recovery slices", r.damage, r.recovery)
+}
+
+// volume splits a recovery volume's name into its set's base name and the
+// blocks the name claims. It returns an empty base for other names.
+func volume(name string) (string, int64) {
+	m := volumeName.FindStringSubmatch(name)
+	if m == nil {
+		return "", 0
+	}
+	claimed, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil {
+		claimed = math.MaxInt64
+	}
+	return name[:len(name)-len(m[0])], claimed
+}
+
+// capped adds without overflow.
+func capped(a, b int64) int64 {
+	if b > math.MaxInt64-a {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// damaged counts the slices of a file of size bytes that its missing parts
+// overlap. It reports false when the part layout cannot be confirmed.
+func damaged(ctx context.Context, c *nntppool.Client, segments []segment, size, slice int64, missing map[string]bool) (int64, bool) {
+	// Prefer the first present part. It is the last only if nothing else is.
+	var lost []int64
+	pick := -1
+	for i, s := range segments {
+		if missing[s.ID] {
+			lost = append(lost, int64(s.Number))
+		} else if pick < 0 {
+			pick = i
+		}
+	}
+	count := int64(len(segments))
+	if len(lost) == 0 {
+		return 0, true
+	}
+	if pick < 0 {
+		return (size-1)/slice + 1, true
+	}
+	if size > count*maxArticle {
+		return 0, false
+	}
+	m, _, err := article(ctx, c, segments[pick])
+	if err != nil || m.FileSize != size {
+		return 0, false
+	}
+	// Posters use one part size for all but the last part.
+	part, k := m.PartSize, int64(segments[pick].Number)
+	if k == count {
+		if m.PartBegin%(count-1) != 0 || m.PartBegin+m.PartSize != size {
+			return 0, false
+		}
+		part = m.PartBegin / (count - 1)
+	} else if m.PartBegin != (k-1)*part {
+		return 0, false
+	}
+	if part <= 0 || (size-1)/part+1 != count {
+		return 0, false
+	}
+	var slices, next int64
+	for _, k := range lost {
+		first, last := max((k-1)*part/slice, next), (min(k*part, size)-1)/slice
+		if first <= last {
+			slices, next = slices+last-first+1, last+1
+		}
+	}
+	return slices, true
+}
+
+// fetchFile downloads a small file whose articles all exist.
+func fetchFile(ctx context.Context, c *nntppool.Client, segments []segment, missing map[string]bool) ([]byte, error) {
+	var data []byte
+	var size int64
+	for _, s := range segments {
+		if missing[s.ID] {
+			return nil, errCoverage
+		}
+		m, part, err := article(ctx, c, s)
+		if err != nil {
+			return nil, err
+		}
+		if m.FileSize > maxArticle || size != 0 && m.FileSize != size || m.PartBegin != int64(len(data)) || m.PartSize > m.FileSize-m.PartBegin {
+			return nil, errCoverage
+		}
+		size = m.FileSize
+		data = append(data, part...)
+	}
+	if int64(len(data)) != size {
+		return nil, errCoverage
+	}
+	return data, nil
+}

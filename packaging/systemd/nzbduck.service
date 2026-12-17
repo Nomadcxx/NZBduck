@@ -1,0 +1,39 @@
+[Unit]
+Description=NZBduck Usenet Downloader
+Documentation=https://github.com/Nomadcxx/NZBduck
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+WatchdogSec=60s
+User=nzbduck
+Group=nzbduck
+UMask=0002
+StateDirectory=nzbduck
+StateDirectoryMode=0700
+ExecStart=/usr/bin/nzbduck -state /var/lib/nzbduck serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+
+# Filesystem & privilege hardening.
+# Add your bound download, completion and staging directories in a drop-in
+# override (see /usr/share/doc/nzbduck/override.conf.example).
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/nzbduck
+
+# Bubblewrap (bwrap) needs user/mount namespaces for isolated PAR2 and archive
+# post-processing. Do not set RestrictNamespaces=yes.
+# PAR2 repair allocates a bounded private tmpfs sized from MemAvailable; avoid
+# setting a tight MemoryMax below the largest expected PAR2 repair volume.
+
+[Install]
+WantedBy=multi-user.target

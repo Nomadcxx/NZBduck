@@ -1,0 +1,348 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/javi11/nntppool/v5"
+	"github.com/pelletier/go-toml/v2"
+	"golang.org/x/sys/unix"
+)
+
+const defaultListen = "127.0.0.1:8080"
+
+type serverConfig struct {
+	Name        string `toml:"name,omitempty" json:"name"`
+	Address     string `toml:"address" json:"address"`
+	Username    string `toml:"username,omitempty" json:"username"`
+	Password    string `toml:"password,omitempty" json:"password,omitempty"`
+	Connections int    `toml:"connections,omitempty" json:"connections"`
+	Backup      bool   `toml:"backup,omitempty" json:"backup"`
+	Plaintext   bool   `toml:"plaintext,omitempty" json:"plaintext"`
+	Retention   int    `toml:"retention,omitempty" json:"retention"`
+	Enabled     *bool  `toml:"enabled,omitempty" json:"enabled"`
+}
+
+func (s serverConfig) isEnabled() bool {
+	return s.Enabled == nil || *s.Enabled
+}
+
+func (s serverConfig) label(idx int) string {
+	if strings.TrimSpace(s.Name) != "" {
+		return strings.TrimSpace(s.Name)
+	}
+	return fmt.Sprintf("server-%d", idx+1)
+}
+
+type authConfig struct {
+	Username      string `toml:"username,omitempty"`
+	PasswordHash  string `toml:"password_hash,omitempty"`
+	SetupComplete bool   `toml:"setup_complete,omitempty"`
+}
+
+type config struct {
+	Listen             string            `toml:"listen,omitempty"`
+	APIKey             string            `toml:"api_key,omitempty"`
+	NZBKey             string            `toml:"nzb_key,omitempty"`
+	Categories         map[string]policy `toml:"category,omitempty"`
+	roots              map[string]*destination
+	Floor              int64 `toml:"floor_bytes"`
+	Precheck           bool  `toml:"precheck"`
+	// RateLimit caps download speed in bytes per second. Zero means none.
+	RateLimit          int64          `toml:"rate_limit_bytes"`
+	FailureCap         *int           `toml:"failure_cap,omitempty"`
+	FailureWindowHours *int           `toml:"failure_window_hours,omitempty"`
+	NZBRetentionDays   *int           `toml:"nzb_retention_days,omitempty"`
+	WatchDir           string         `toml:"watch_dir,omitempty"`
+	WatchCategory      string         `toml:"watch_category,omitempty"`
+	AllowPrivateURLs   []string       `toml:"allow_private_urls,omitempty"`
+	Auth               authConfig     `toml:"auth,omitempty"`
+	Servers            []serverConfig `toml:"server,omitempty"`
+}
+
+func (cfg config) failureCap() int {
+	if cfg.FailureCap == nil {
+		return failureLimit
+	}
+	return *cfg.FailureCap
+}
+
+func (cfg config) failureWindowSeconds() int64 {
+	if cfg.FailureWindowHours == nil {
+		return failureWindow
+	}
+	return int64(*cfg.FailureWindowHours) * 3600
+}
+
+func (cfg config) nzbRetentionDays() int {
+	if cfg.NZBRetentionDays == nil {
+		return 14
+	}
+	return *cfg.NZBRetentionDays
+}
+
+func (cfg config) listenAddr() string {
+	if strings.TrimSpace(cfg.Listen) != "" {
+		return strings.TrimSpace(cfg.Listen)
+	}
+	return defaultListen
+}
+
+func validateConfig(cfg config) error {
+	if cfg.Floor <= 0 || cfg.RateLimit < 0 {
+		return errors.New("invalid config.toml (check keys, positive floor_bytes and rate_limit_bytes of 0 or more)")
+	}
+	if cfg.FailureCap != nil && (*cfg.FailureCap < 0 || *cfg.FailureCap > 100) {
+		return errors.New("failure_cap must be between 0 and 100")
+	}
+	if cfg.FailureWindowHours != nil && (*cfg.FailureWindowHours < 1 || *cfg.FailureWindowHours > 720) {
+		return errors.New("failure_window_hours must be between 1 and 720")
+	}
+	if cfg.NZBRetentionDays != nil && (*cfg.NZBRetentionDays < 0 || *cfg.NZBRetentionDays > 3650) {
+		return errors.New("nzb_retention_days must be between 0 and 3650")
+	}
+	if cfg.WatchCategory != "" && !categoryName.MatchString(cfg.WatchCategory) {
+		return errors.New("invalid watch_category")
+	}
+	if cfg.Listen != "" {
+		host, port, err := net.SplitHostPort(cfg.Listen)
+		p, e := strconv.ParseUint(port, 10, 16)
+		if err != nil || e != nil || (host != "" && strings.ContainsAny(host, "\r\n\x00")) || p > 65535 {
+			return errors.New("invalid listen address")
+		}
+	}
+	for _, entry := range cfg.AllowPrivateURLs {
+		if strings.TrimSpace(entry) == "" || strings.ContainsAny(entry, "\r\n\x00") {
+			return errors.New("invalid allow_private_urls entry")
+		}
+	}
+	for name, p := range cfg.Categories {
+		if !categoryName.MatchString(name) || p.WarnDays < 0 || p.WarnDays > 36500 || p.ExpireDays < 0 || p.ExpireDays > 36500 ||
+			p.WarnBytes < 0 || p.PasswordHours < 0 || p.PasswordHours > 720 || p.Priority < -1 || p.Priority > 1 {
+			return errors.New("invalid category policy")
+		}
+	}
+	return nil
+}
+
+func validateServer(i int, s serverConfig) error {
+	host, port, err := net.SplitHostPort(s.Address)
+	p, e := strconv.ParseUint(port, 10, 16)
+	if err != nil || host == "" || e != nil || p == 0 || s.Connections < 0 || s.Connections > 100 ||
+		s.Retention < 0 || s.Retention > 100000 ||
+		strings.ContainsAny(s.Name+s.Username+s.Password, "\r\n\x00") || (s.Username == "") != (s.Password == "") {
+		return fmt.Errorf("invalid server %d in config.toml", i+1)
+	}
+	if s.Plaintext && s.Username != "" {
+		return errors.New("credentials require TLS")
+	}
+	return nil
+}
+
+func loadConfig(state *os.File) (config, error) {
+	cfg := config{Floor: 1 << 30, Precheck: true}
+	f, err := openChild(state, "config.toml", unix.O_RDONLY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return cfg, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 1<<20 {
+		return cfg, errors.New("config.toml must be a private regular file (0600) under 1 MiB")
+	}
+	if err := toml.NewDecoder(f).DisallowUnknownFields().Decode(&cfg); err != nil {
+		return cfg, errors.New("invalid config.toml (check keys, positive floor_bytes and rate_limit_bytes of 0 or more)")
+	}
+	if err := validateConfig(cfg); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+// saveConfig writes config.toml atomically inside state with mode 0600.
+func saveConfig(state *os.File, cfg config) error {
+	if err := validateConfig(cfg); err != nil {
+		return err
+	}
+	for i, s := range cfg.Servers {
+		if err := validateServer(i, s); err != nil {
+			return err
+		}
+	}
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
+		return err
+	}
+	tmpName := ".config.toml." + rand.Text()
+	f, err := openChild(state, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(buf.Bytes())
+	serr := f.Sync()
+	cerr := f.Close()
+	if err = errors.Join(werr, serr, cerr); err != nil {
+		unix.Unlinkat(int(state.Fd()), tmpName, 0)
+		return err
+	}
+	if err = unix.Renameat(int(state.Fd()), tmpName, int(state.Fd()), "config.toml"); err != nil {
+		unix.Unlinkat(int(state.Fd()), tmpName, 0)
+		return err
+	}
+	return state.Sync()
+}
+
+func randomHexKey(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func ensureAPIKeys(state *os.File, cfg *config) (bool, error) {
+	changed := false
+	if cfg.APIKey == "" {
+		cfg.APIKey = randomHexKey(16)
+		changed = true
+	}
+	if cfg.NZBKey == "" {
+		cfg.NZBKey = randomHexKey(16)
+		changed = true
+	}
+	if changed {
+		if err := saveConfig(state, *cfg); err != nil {
+			return false, err
+		}
+	}
+	return changed, nil
+}
+
+const pbkdf2Iterations = 600000
+
+func hashPassword(password string) (string, error) {
+	if len(password) < 8 || len(password) > 1024 {
+		return "", errors.New("password must be between 8 and 1024 characters")
+	}
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	key, err := pbkdf2.Key(sha256.New, password, salt, pbkdf2Iterations, 32)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("pbkdf2-sha256$%d$%s$%s", pbkdf2Iterations, hex.EncodeToString(salt), hex.EncodeToString(key)), nil
+}
+
+func verifyPassword(encoded, password string) bool {
+	parts := strings.Split(encoded, "$")
+	if len(parts) != 4 || parts[0] != "pbkdf2-sha256" {
+		return false
+	}
+	iters, err := strconv.Atoi(parts[1])
+	if err != nil || iters < 10000 || iters > 2000000 {
+		return false
+	}
+	salt, err := hex.DecodeString(parts[2])
+	if err != nil || len(salt) == 0 {
+		return false
+	}
+	want, err := hex.DecodeString(parts[3])
+	if err != nil || len(want) == 0 {
+		return false
+	}
+	got, err := pbkdf2.Key(sha256.New, password, salt, iters, len(want))
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+// cleanJobName strips {{password}} suffixes and trims whitespace so secrets
+// embedded in NZB filenames never appear in responses or logs.
+func cleanJobName(name string) string {
+	clean, _, _ := strings.Cut(name, "{{")
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		return "unnamed"
+	}
+	return clean
+}
+
+// cleanDisplayTitle strips {{password}} and any trailing .nzb suffix.
+func cleanDisplayTitle(name string) string {
+	clean := cleanJobName(name)
+	if len(clean) > 4 && strings.EqualFold(clean[len(clean)-4:], ".nzb") {
+		clean = strings.TrimSpace(clean[:len(clean)-4])
+	}
+	if clean == "" {
+		return "unnamed"
+	}
+	return clean
+}
+
+// testServerConnection verifies connectivity, TLS and authentication for one
+// NNTP server without storing or mutating queue state.
+func testServerConnection(ctx context.Context, s serverConfig) (time.Duration, error) {
+	if err := validateServer(0, s); err != nil {
+		return 0, err
+	}
+	host, _, _ := net.SplitHostPort(s.Address)
+	p := nntppool.Provider{
+		Name:        s.label(0),
+		Host:        s.Address,
+		Connections: 1,
+		SkipPing:    false,
+		Auth:        nntppool.Auth{Username: s.Username, Password: s.Password},
+	}
+	if !s.Plaintext {
+		p.TLSConfig = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+	}
+	start := time.Now()
+	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	c, err := nntppool.NewClient(tctx, []nntppool.Provider{p})
+	if err != nil {
+		return time.Since(start), providerError("NNTP connection failed", err)
+	}
+	defer c.Close()
+	// Exercise an authenticated round-trip using a synthetic STAT probe.
+	_, err = c.Exists(tctx, nntppool.Req{MessageID: "nzbduck-probe@invalid.example"})
+	if err != nil && !errors.Is(err, nntppool.ErrArticleNotFound) {
+		return time.Since(start), providerError("NNTP probe failed", err)
+	}
+	return time.Since(start), nil
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}

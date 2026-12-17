@@ -1,0 +1,98 @@
+version: 2
+
+project_name: nzbduck
+
+before:
+  hooks:
+    - sh -c "cd web && npm ci && npm run build"
+
+builds:
+  - id: nzbduck-linux-amd64
+    binary: nzbduck
+    main: .
+    flags: [-p, "2"]
+    goos:
+      - linux
+    goarch:
+      - amd64
+    env:
+      - CGO_ENABLED=1
+    tags:
+      - netgo
+      - osusergo
+    ldflags:
+      - -s -w -linkmode external -extldflags -static
+
+  - id: nzbduck-linux-arm64
+    binary: nzbduck
+    main: .
+    flags: [-p, "2"]
+    goos:
+      - linux
+    goarch:
+      - arm64
+    env:
+      - CGO_ENABLED=1
+      - CC=aarch64-linux-gnu-gcc
+      - CXX=aarch64-linux-gnu-g++
+    tags:
+      - netgo
+      - osusergo
+    ldflags:
+      - -s -w -linkmode external -extldflags -static
+
+archives:
+  - id: nzbduck
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - packaging/systemd/*
+
+checksum:
+  name_template: "checksums.txt"
+
+nfpms:
+  - id: nzbduck
+    package_name: nzbduck
+    bindir: /usr/bin
+    ids:
+      - nzbduck-linux-amd64
+      - nzbduck-linux-arm64
+    vendor: Nomadcxx
+    homepage: https://github.com/Nomadcxx/NZBduck
+    maintainer: Nomadcxx <https://github.com/Nomadcxx/NZBduck>
+    description: Linux-first Usenet downloader with strict disk accounting and SABnzbd API compatibility
+    license: GPL-3.0-or-later
+    formats:
+      - deb
+      - rpm
+    dependencies:
+      - bubblewrap
+      - util-linux
+      - coreutils
+    recommends:
+      - unrar
+      - 7zip
+      - par2
+    contents:
+      - src: packaging/systemd/nzbduck.service
+        dst: /usr/lib/systemd/system/nzbduck.service
+        file_info:
+          mode: 0644
+      - src: packaging/systemd/nzbduck.sysusers
+        dst: /usr/lib/sysusers.d/nzbduck.conf
+        file_info:
+          mode: 0644
+      - src: packaging/systemd/nzbduck.tmpfiles
+        dst: /usr/lib/tmpfiles.d/nzbduck.conf
+        file_info:
+          mode: 0644
+      - src: packaging/systemd/override.conf.example
+        dst: /usr/share/doc/nzbduck/override.conf.example
+        file_info:
+          mode: 0644
+    scripts:
+      postinstall: packaging/scripts/postinstall.sh
+      preremove: packaging/scripts/preremove.sh

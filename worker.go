@@ -1,0 +1,351 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"io"
+	"log"
+	"os"
+	"time"
+
+	"github.com/javi11/nntppool/v5"
+)
+
+// pollEvery paces checks for new jobs and client requests. tidyEvery paces
+// cleanup retries. spaceRetry delays admission after the disk fills. Tests
+// shorten all three.
+var (
+	pollEvery  = time.Second
+	tidyEvery  = time.Minute
+	spaceRetry = 30 * time.Second
+)
+
+type worker struct {
+	db            *sql.DB
+	root          *os.File
+	cfg           config
+	log           *log.Logger
+	tidied        time.Time
+	ctx           context.Context
+	state         *os.File
+	post          int64
+	cancel        context.CancelFunc
+	finished      chan error
+	tracker       *runtimeTracker
+	reload        func() (*os.File, config)
+	wake          <-chan struct{}
+	watchRejected map[string]int64
+}
+
+// serve downloads one job at a time until ctx ends. It owns the roots and
+// learns about client changes from the database.
+// One post-processing job can run alongside the current download.
+func serve(ctx context.Context, db *sql.DB, root, state *os.File, cfg config, out io.Writer) error {
+	return serveManaged(ctx, db, root, state, cfg, out, nil, nil, nil)
+}
+
+func serveManaged(ctx context.Context, db *sql.DB, root, state *os.File, cfg config, out io.Writer, tracker *runtimeTracker, reload func() (*os.File, config), wake <-chan struct{}) error {
+	// The caller has just reconciled.
+	w := &worker{
+		ctx: ctx, state: state, db: db, root: root, cfg: cfg,
+		log: log.New(out, "", log.LstdFlags), tidied: time.Now(),
+		tracker: tracker, reload: reload, wake: wake, watchRejected: map[string]int64{},
+	}
+	defer func() {
+		if w.post != 0 {
+			w.cancel()
+			w.report(w.post, <-w.finished)
+			w.tracker.setPostJob(0)
+		}
+	}()
+	for _, problem := range toolProblems() {
+		w.log.Printf("post-processing error: %s", problem)
+	}
+	w.log.Printf("worker started")
+	var admitAfter time.Time
+	offline := false
+	for ctx.Err() == nil {
+		if w.reload != nil {
+			prevRoot := w.root
+			w.root, w.cfg = w.reload()
+			if prevRoot == nil && w.root != nil {
+				w.tidied = time.Time{}
+			}
+		}
+		if w.root == nil {
+			// Waiting for first-run setup or offline download root to appear.
+			select {
+			case <-ctx.Done():
+			case <-w.wake:
+			case <-time.After(pollEvery):
+			}
+			continue
+		}
+		err := checkRoot(db, w.root)
+		if !offline && err != nil {
+			w.log.Printf("worker paused: %v", err)
+		} else if offline && err == nil {
+			w.log.Print("download root available")
+			w.tidied = time.Time{}
+		}
+		offline = err != nil
+		w.tracker.setRootOffline(err)
+		// Requests still commit while offline. Cleanup rechecks the binding
+		// and leaves its intent pending until the root returns.
+		if err := w.tidy(0); err != nil {
+			return err
+		}
+		if !admitAfter.IsZero() && !time.Now().Before(admitAfter) {
+			w.tracker.setLowSpace(time.Time{})
+		}
+		if !offline && time.Now().After(admitAfter) {
+			j, n, err := next(db, w.root, state, w.cfg, 0)
+			if err != nil && !errors.Is(err, errNoJob) {
+				return err
+			}
+			if err == nil {
+				j.tracker = w.tracker
+				w.log.Printf("job %d: attempt %d started", j.id, j.attempt)
+				// A different job can win dispatch during the cooldown.
+				j.resuming = j.resuming || !admitAfter.IsZero()
+				admitAfter = time.Time{}
+				w.tracker.setLowSpace(time.Time{})
+				err = w.supervise(ctx, j, n)
+				if errors.Is(err, errSpace) {
+					admitAfter = time.Now().Add(spaceRetry)
+					w.tracker.setLowSpace(admitAfter)
+				}
+				w.report(j.id, err)
+				continue
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-w.wake:
+		case <-time.After(pollEvery):
+		}
+	}
+	w.log.Printf("worker stopped")
+	return nil
+}
+
+// supervise runs one attempt. A client's discard or pause, global pause, or shutdown,
+// cancels it. settle records the outcome only after run returns, so the
+// attempt's writers have stopped.
+func (w *worker) supervise(ctx context.Context, j download, n *nzb) error {
+	attempt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var stats nntppool.ClientStats
+	j.stats = &stats
+	defer func() {
+		for _, p := range stats.Providers {
+			w.log.Printf("job %d: %s sent %d bytes, %d missing, %d errors", j.id, p.Name, p.BytesConsumed, p.Missing, p.Errors)
+		}
+		if err := recordProviderStats(w.db, stats); err != nil {
+			w.log.Printf("record provider stats: %v", err)
+		}
+	}()
+	done := make(chan error, 1)
+	go func() { done <- j.run(attempt, w.cfg, n) }()
+	var request string
+	var rootErr error
+	globalPaused := false
+	tick := time.NewTicker(pollEvery)
+	defer tick.Stop()
+	checkControl := func() {
+		var curReq string
+		if err := w.db.QueryRow("SELECT request FROM jobs WHERE id=?", j.id).Scan(&curReq); err != nil {
+			w.log.Printf("job %d: %v", j.id, err)
+		} else if curReq != "" {
+			request = curReq
+		}
+		if rootErr == nil {
+			rootErr = checkRoot(w.db, w.root)
+		}
+		if !globalPaused {
+			if paused, _ := getGlobalPause(w.db); paused {
+				globalPaused = true
+			}
+		}
+		if request != "" || rootErr != nil || globalPaused {
+			cancel()
+		}
+		if err := w.tidy(j.id); err != nil {
+			w.log.Printf("tidy: %v", err)
+		}
+	}
+	for {
+		select {
+		case err := <-done:
+			// Re-read authoritative request so a withdrawn pause (resume) or a
+			// newly arrived discard during cancellation is never missed.
+			var curReq string
+			if qerr := w.db.QueryRow("SELECT request FROM jobs WHERE id=?", j.id).Scan(&curReq); qerr == nil {
+				if curReq == "discard" || curReq == "pause" {
+					request = curReq
+				} else if request == "pause" && curReq == "" {
+					if err != nil {
+						return j.transition("waiting", 0, "")
+					}
+					request = ""
+				}
+			}
+			if err != nil && request == "" && ctx.Err() != nil {
+				return j.transition("waiting", 0, "interrupted by worker shutdown")
+			}
+			if err != nil && request == "" && globalPaused {
+				return j.transition("waiting", 0, "paused globally")
+			}
+			if err != nil && request == "" && rootErr != nil {
+				return j.transition("waiting", 0, rootErr.Error())
+			}
+			return j.settle(err, request)
+		case <-w.wake:
+			checkControl()
+		case <-tick.C:
+			checkControl()
+		}
+	}
+}
+
+// report logs where an attempt left its job.
+func (w *worker) report(id int64, err error) {
+	var state, reason string
+	if e := w.db.QueryRow("SELECT state,reason FROM jobs WHERE id=?", id).Scan(&state, &reason); e != nil {
+		err = errors.Join(err, e)
+	}
+	switch {
+	case err != nil:
+		w.log.Printf("job %d: %s: %v", id, state, err)
+	case reason != "":
+		w.log.Printf("job %d: %s: %s", id, state, reason)
+	default:
+		w.log.Printf("job %d: %s", id, state)
+	}
+}
+
+// tidy retries pending cleanup when due, scans watch_dir and applies client
+// requests for jobs other than the active one.
+func (w *worker) tidy(active int64) error {
+	if w.reload != nil {
+		_, w.cfg = w.reload()
+	}
+	if w.post != 0 {
+		select {
+		case err := <-w.finished:
+			w.cancel()
+			w.report(w.post, err)
+			w.post = 0
+			w.tracker.setPostJob(0)
+			if err != nil {
+				w.tidied = time.Time{}
+			}
+		default:
+			var request string
+			if err := w.db.QueryRow("SELECT request FROM jobs WHERE id=?", w.post).Scan(&request); err != nil {
+				return err
+			}
+			if request != "" || checkRoot(w.db, w.root) != nil {
+				w.cancel()
+			}
+		}
+	}
+	if w.cfg.WatchDir != "" {
+		if err := scanWatchDir(w.db, w.state, w.cfg, w.log, w.watchRejected); err != nil {
+			w.tracker.setWatchError(err)
+		} else {
+			w.tracker.setWatchError(nil)
+		}
+	}
+	if time.Since(w.tidied) >= tidyEvery || w.tracker.takeCleanupRequested() {
+		if err := reconcile(w.db, w.root, w.post); err != nil {
+			return err
+		}
+		if err := reconcileOutputs(w.db, w.root, w.cfg, w.post); err != nil {
+			return err
+		}
+		if err := pruneRetainedNZBs(w.db, w.cfg.nzbRetentionDays()); err != nil {
+			w.log.Printf("prune retained NZBs: %v", err)
+		}
+		w.tidied = time.Now()
+	}
+	if err := applyRequests(w.db, w.root, active, w.post); err != nil {
+		return err
+	}
+	if w.post != 0 || len(w.cfg.roots) == 0 || w.ctx.Err() != nil || checkRoot(w.db, w.root) != nil {
+		return nil
+	}
+	j, err := ready(w.db, w.root, w.state, w.cfg, 0, active, false)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(w.ctx)
+	done := make(chan error, 1)
+	w.post, w.cancel, w.finished = j.id, cancel, done
+	w.tracker.setPostJob(j.id)
+	go func() { done <- j.process(ctx, w.cfg) }()
+	return nil
+}
+
+// applyRequests carries out client requests for jobs that are not running.
+// Requests for finished or departing jobs lapse.
+func applyRequests(db *sql.DB, root *os.File, active, post int64) error {
+	type pending struct {
+		j              download
+		state, request string
+	}
+	rows, err := db.Query("SELECT id,attempt,state,request FROM jobs WHERE request!='' AND id NOT IN (?,?)", active, post)
+	if err != nil {
+		return err
+	}
+	var requests []pending
+	for rows.Next() {
+		p := pending{j: download{db: db, root: root}}
+		if err = rows.Scan(&p.j.id, &p.j.attempt, &p.state, &p.request); err != nil {
+			rows.Close()
+			return err
+		}
+		requests = append(requests, p)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	for _, p := range requests {
+		switch {
+		case p.state == "publishing":
+			continue
+		case p.state == "completed" && p.request == "discard":
+			_, err = db.Exec("UPDATE publications SET cleanup='explicit receipt' WHERE attempt=?", p.j.attempt)
+			if err == nil {
+				_, err = db.Exec("UPDATE jobs SET request='' WHERE id=?", p.j.id)
+			}
+		case p.state == "claimed" || p.state == "failed" || p.state == "discarded" || p.state == "discarding":
+			_, err = db.Exec("UPDATE jobs SET request='' WHERE id=?", p.j.id)
+		case p.request == "discard":
+			// A cleanup problem stays recorded on the attempt.
+			_, err = p.j.terminate("discarding", "discarded", "user requested discard")
+		case p.request == "pause" && p.state != "verifying":
+			err = inTx(db, func(tx *sql.Tx) error {
+				var cur string
+				if e := tx.QueryRow("SELECT request FROM jobs WHERE id=?", p.j.id).Scan(&cur); e != nil {
+					return e
+				}
+				if cur != "pause" {
+					return nil
+				}
+				return holdPaused(tx, p.j.id)
+			})
+		default:
+			_, err = db.Exec("UPDATE jobs SET request='' WHERE id=? AND request='pause'", p.j.id)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}

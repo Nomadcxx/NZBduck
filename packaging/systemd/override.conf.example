@@ -1,0 +1,12 @@
+# Copy to /etc/systemd/system/nzbduck.service.d/override.conf and run:
+#   sudo systemctl daemon-reload && sudo systemctl restart nzbduck
+#
+# Grant shared group access so importers (such as Plex2Jellyfin, Sonarr or
+# Radarr) can move published files out of completion roots, and whitelist only
+# the roots bound to NZBduck.
+
+[Service]
+# SupplementaryGroups=media
+# ReadWritePaths=/srv/nzbduck/work /srv/nzbduck/complete/default /srv/nzbduck/complete/tv /srv/nzbduck/complete/movies
+# For cross-device completion roots, also add the private staging path:
+# ReadWritePaths=/media/nzbduck-stage

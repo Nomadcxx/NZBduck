@@ -1,0 +1,52 @@
+name: nzbduck
+arch: amd64
+platform: linux
+version: 1.0.0
+section: net
+priority: optional
+maintainer: Nomadcxx <https://github.com/Nomadcxx/NZBduck>
+description: |
+  Linux-first Usenet downloader with strict disk accounting,
+  SABnzbd API compatibility and an embedded web UI.
+vendor: Nomadcxx
+homepage: https://github.com/Nomadcxx/NZBduck
+license: GPL-3.0-or-later
+
+depends:
+  - bubblewrap
+  - util-linux
+  - coreutils
+recommends:
+  - unrar
+  - 7zip
+  - par2
+
+contents:
+  - src: ./nzbduck
+    dst: /usr/bin/nzbduck
+    file_info:
+      mode: 0755
+  - src: packaging/systemd/nzbduck.service
+    dst: /usr/lib/systemd/system/nzbduck.service
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/nzbduck.sysusers
+    dst: /usr/lib/sysusers.d/nzbduck.conf
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/nzbduck.tmpfiles
+    dst: /usr/lib/tmpfiles.d/nzbduck.conf
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/override.conf.example
+    dst: /usr/share/doc/nzbduck/override.conf.example
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/licenses/nzbduck/LICENSE
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh
