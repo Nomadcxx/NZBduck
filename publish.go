@@ -773,6 +773,10 @@ func (p publication) handoff(cfg config, work, out, dir *os.File, library, conte
 }
 
 func reconcileOutputs(db *sql.DB, work *os.File, cfg config, active int64) error {
+	return reconcileOutputsNotify(db, work, cfg, active, nil)
+}
+
+func reconcileOutputsNotify(db *sql.DB, work *os.File, cfg config, active int64, onExpired func(int64)) error {
 	if err := checkRoot(db, work); err != nil {
 		return nil
 	}
@@ -787,6 +791,9 @@ func reconcileOutputs(db *sql.DB, work *os.File, cfg config, active int64) error
 		}
 		if _, err = j.terminate("failed", "failed", "archive password hold expired"); err != nil {
 			return err
+		}
+		if onExpired != nil {
+			onExpired(j.id)
 		}
 	}
 	all, err := publications(db)

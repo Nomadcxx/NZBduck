@@ -137,10 +137,32 @@ type runtimeTracker struct {
 	watchError        string
 	postJob           int64
 	cleanupRequested  bool
+	onNotify          func(notifyEvent)
 }
 
 func newRuntimeTracker() *runtimeTracker {
 	return &runtimeTracker{startedAt: time.Now()}
+}
+
+func (r *runtimeTracker) setNotifier(fn func(notifyEvent)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onNotify = fn
+	r.mu.Unlock()
+}
+
+func (r *runtimeTracker) emitNotify(ev notifyEvent) {
+	if r == nil {
+		return
+	}
+	r.mu.RLock()
+	fn := r.onNotify
+	r.mu.RUnlock()
+	if fn != nil {
+		fn(ev)
+	}
 }
 
 func (r *runtimeTracker) startJob(jobID, attemptID, totalBytes, doneBytes int64) {
@@ -248,6 +270,7 @@ func (r *runtimeTracker) setWatchError(err error) {
 		r.watchError = err.Error()
 	}
 }
+
 func (r *runtimeTracker) requestCleanup() {
 	if r == nil {
 		return
@@ -269,7 +292,6 @@ func (r *runtimeTracker) takeCleanupRequested() bool {
 	r.cleanupRequested = false
 	return true
 }
-
 
 type runtimeSnapshot struct {
 	UptimeSeconds     int64

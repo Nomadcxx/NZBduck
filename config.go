@@ -12,9 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/mail"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,7 +27,123 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const defaultListen = "127.0.0.1:8080"
+const (
+	defaultListen    = "127.0.0.1:8080"
+	maxNotifications = 64
+)
+
+var (
+	notificationIDRe           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	supportedNotificationTypes = []string{
+		"discord",
+		"ntfy",
+		"pushover",
+		"gotify",
+		"telegram",
+		"webhook",
+		"email",
+		"apprise",
+	}
+	supportedNotificationEvents = []string{
+		"startup",
+		"add",
+		"complete",
+		"failed",
+		"password",
+		"queue_done",
+		"warning",
+	}
+)
+
+type notificationConfig struct {
+	ID         string   `toml:"id" json:"id"`
+	Name       string   `toml:"name" json:"name"`
+	Type       string   `toml:"type" json:"type"`
+	Enabled    *bool    `toml:"enabled,omitempty" json:"enabled"`
+	URL        string   `toml:"url,omitempty" json:"url,omitempty"`
+	Token      string   `toml:"token,omitempty" json:"token,omitempty"`
+	UserKey    string   `toml:"user_key,omitempty" json:"user_key,omitempty"`
+	SMTPHost   string   `toml:"smtp_host,omitempty" json:"smtp_host,omitempty"`
+	SMTPPort   int      `toml:"smtp_port,omitempty" json:"smtp_port,omitempty"`
+	SMTPUser   string   `toml:"smtp_user,omitempty" json:"smtp_user,omitempty"`
+	SMTPPass   string   `toml:"smtp_pass,omitempty" json:"smtp_pass,omitempty"`
+	EmailFrom  string   `toml:"email_from,omitempty" json:"email_from,omitempty"`
+	EmailTo    string   `toml:"email_to,omitempty" json:"email_to,omitempty"`
+	Events     []string `toml:"events,omitempty" json:"events"`
+	Categories []string `toml:"categories,omitempty" json:"categories,omitempty"`
+	Priority   string   `toml:"priority,omitempty" json:"priority,omitempty"`
+}
+
+func (n notificationConfig) isEnabled() bool {
+	return n.Enabled == nil || *n.Enabled
+}
+
+func (n notificationConfig) label(idx int) string {
+	if s := strings.TrimSpace(n.Name); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(n.ID); s != "" {
+		return s
+	}
+	return fmt.Sprintf("notification-%d", idx+1)
+}
+
+func (n notificationConfig) effectivePriority() string {
+	switch strings.ToLower(strings.TrimSpace(n.Priority)) {
+	case "low", "high":
+		return strings.ToLower(strings.TrimSpace(n.Priority))
+	default:
+		return "default"
+	}
+}
+
+func (n notificationConfig) effectiveSMTPPort() int {
+	if n.SMTPPort > 0 {
+		return n.SMTPPort
+	}
+	return 587
+}
+
+func (n notificationConfig) subscribesEvent(event string) bool {
+	event = strings.ToLower(strings.TrimSpace(event))
+	for _, e := range n.Events {
+		if strings.EqualFold(strings.TrimSpace(e), event) {
+			return true
+		}
+	}
+	return false
+}
+
+func (n notificationConfig) matchesCategory(cat string) bool {
+	if len(n.Categories) == 0 || strings.TrimSpace(cat) == "" {
+		return true
+	}
+	for _, c := range n.Categories {
+		if strings.EqualFold(strings.TrimSpace(c), strings.TrimSpace(cat)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (n notificationConfig) clone() notificationConfig {
+	cp := n
+	if n.Enabled != nil {
+		v := *n.Enabled
+		cp.Enabled = &v
+	}
+	if len(n.Events) > 0 {
+		cp.Events = append([]string(nil), n.Events...)
+	} else {
+		cp.Events = nil
+	}
+	if len(n.Categories) > 0 {
+		cp.Categories = append([]string(nil), n.Categories...)
+	} else {
+		cp.Categories = nil
+	}
+	return cp
+}
 
 type serverConfig struct {
 	Name        string `toml:"name,omitempty" json:"name"`
@@ -75,9 +194,19 @@ type config struct {
 	AllowPrivateURLs   []string `toml:"allow_private_urls,omitempty"`
 	// NotifyURL receives each lasting warning as a plain-text POST. It may
 	// carry a token, so the API never returns it.
-	NotifyURL string         `toml:"notify_url,omitempty"`
-	Auth      authConfig     `toml:"auth,omitempty"`
-	Servers   []serverConfig `toml:"server,omitempty"`
+	NotifyURL     string               `toml:"notify_url,omitempty"`
+	Notifications []notificationConfig `toml:"notification,omitempty"`
+	Auth          authConfig           `toml:"auth,omitempty"`
+	Servers       []serverConfig       `toml:"server,omitempty"`
+}
+
+func (cfg config) hasEnabledNotificationEvent(event string) bool {
+	for _, n := range cfg.Notifications {
+		if n.isEnabled() && n.subscribesEvent(event) {
+			return true
+		}
+	}
+	return false
 }
 
 func (cfg config) failureCap() int {
@@ -118,6 +247,130 @@ func (cfg config) listenAddrs() []string {
 	return addrs
 }
 
+func validateHTTPURL(raw, field string) error {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return fmt.Errorf("%s must be a valid http or https URL", field)
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fmt.Errorf("%s must be a valid http or https URL", field)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("%s must be an http or https URL", field)
+	}
+	return nil
+}
+
+func parseEmailRecipients(raw string) ([]string, error) {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if strings.ContainsAny(part, "\r\n\x00") {
+			return nil, errors.New("email recipient contains invalid control characters")
+		}
+		addr, err := mail.ParseAddress(part)
+		if err != nil || strings.TrimSpace(addr.Address) == "" {
+			return nil, fmt.Errorf("invalid email recipient %q", part)
+		}
+		out = append(out, addr.Address)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("at least one valid email_to recipient is required")
+	}
+	return out, nil
+}
+
+func validateNotification(i int, n notificationConfig) error {
+	id := strings.TrimSpace(n.ID)
+	if !notificationIDRe.MatchString(id) {
+		return fmt.Errorf("notification %d: id must match [A-Za-z0-9._-] (1-64 chars)", i+1)
+	}
+	name := strings.TrimSpace(n.Name)
+	if name == "" || len(name) > 120 || strings.ContainsAny(name, "\r\n\x00") {
+		return fmt.Errorf("notification %q: name must be 1-120 characters", id)
+	}
+	typ := strings.ToLower(strings.TrimSpace(n.Type))
+	if !slices.Contains(supportedNotificationTypes, typ) {
+		return fmt.Errorf("notification %q: unsupported type %q", id, n.Type)
+	}
+	for _, s := range []string{n.URL, n.Token, n.UserKey, n.SMTPHost, n.SMTPUser, n.SMTPPass, n.EmailFrom, n.EmailTo, n.Priority} {
+		if strings.ContainsAny(s, "\r\n\x00") {
+			return fmt.Errorf("notification %q: fields must not contain newline or NUL characters", id)
+		}
+	}
+	prio := strings.ToLower(strings.TrimSpace(n.Priority))
+	if prio != "" && prio != "default" && prio != "low" && prio != "high" {
+		return fmt.Errorf("notification %q: priority must be default, low, or high", id)
+	}
+	for _, ev := range n.Events {
+		if !slices.Contains(supportedNotificationEvents, strings.ToLower(strings.TrimSpace(ev))) {
+			return fmt.Errorf("notification %q: unsupported event %q", id, ev)
+		}
+	}
+	for _, cat := range n.Categories {
+		if !categoryName.MatchString(strings.ToLower(strings.TrimSpace(cat))) {
+			return fmt.Errorf("notification %q: invalid category filter %q", id, cat)
+		}
+	}
+	switch typ {
+	case "webhook", "ntfy", "discord", "apprise":
+		if err := validateHTTPURL(n.URL, "url"); err != nil {
+			return fmt.Errorf("notification %q: %w", id, err)
+		}
+	case "gotify":
+		if err := validateHTTPURL(n.URL, "url"); err != nil {
+			return fmt.Errorf("notification %q: %w", id, err)
+		}
+		if strings.TrimSpace(n.Token) == "" {
+			return fmt.Errorf("notification %q: gotify requires an application token", id)
+		}
+	case "pushover":
+		if strings.TrimSpace(n.Token) == "" || strings.TrimSpace(n.UserKey) == "" {
+			return fmt.Errorf("notification %q: pushover requires both token and user_key", id)
+		}
+		if strings.TrimSpace(n.URL) != "" {
+			if err := validateHTTPURL(n.URL, "url"); err != nil {
+				return fmt.Errorf("notification %q: %w", id, err)
+			}
+		}
+	case "telegram":
+		if strings.TrimSpace(n.Token) == "" || strings.TrimSpace(n.UserKey) == "" {
+			return fmt.Errorf("notification %q: telegram requires both bot token and chat_id (user_key)", id)
+		}
+		if strings.ContainsAny(n.Token, "/?# \t") {
+			return fmt.Errorf("notification %q: invalid telegram bot token", id)
+		}
+		if strings.TrimSpace(n.URL) != "" {
+			if err := validateHTTPURL(n.URL, "url"); err != nil {
+				return fmt.Errorf("notification %q: %w", id, err)
+			}
+		}
+	case "email":
+		host := strings.TrimSpace(n.SMTPHost)
+		if host == "" || strings.ContainsAny(host, " \t:/") {
+			return fmt.Errorf("notification %q: valid smtp_host is required", id)
+		}
+		if n.SMTPPort < 0 || n.SMTPPort > 65535 {
+			return fmt.Errorf("notification %q: smtp_port must be between 1 and 65535", id)
+		}
+		if n.SMTPPass != "" && strings.TrimSpace(n.SMTPUser) == "" {
+			return fmt.Errorf("notification %q: smtp_user is required when smtp_pass is set", id)
+		}
+		fromAddr, err := mail.ParseAddress(strings.TrimSpace(n.EmailFrom))
+		if err != nil || strings.TrimSpace(fromAddr.Address) == "" {
+			return fmt.Errorf("notification %q: valid email_from address is required", id)
+		}
+		if _, err := parseEmailRecipients(n.EmailTo); err != nil {
+			return fmt.Errorf("notification %q: %w", id, err)
+		}
+	}
+	return nil
+}
+
 func validateConfig(cfg config) error {
 	if cfg.Floor <= 0 || cfg.RateLimit < 0 || (cfg.RAMCacheBytes != nil && *cfg.RAMCacheBytes < 0) {
 		return errors.New("invalid config.toml (check keys, positive floor_bytes and rate_limit_bytes of 0 or more)")
@@ -147,9 +400,23 @@ func validateConfig(cfg config) error {
 		}
 	}
 	if cfg.NotifyURL != "" {
-		if u, err := url.Parse(cfg.NotifyURL); err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
-			return errors.New("notify_url must be an http or https URL")
+		if err := validateHTTPURL(cfg.NotifyURL, "notify_url"); err != nil {
+			return err
 		}
+	}
+	if len(cfg.Notifications) > maxNotifications {
+		return fmt.Errorf("at most %d notification channels are allowed", maxNotifications)
+	}
+	seenNotif := map[string]bool{}
+	for i, n := range cfg.Notifications {
+		if err := validateNotification(i, n); err != nil {
+			return err
+		}
+		key := strings.ToLower(strings.TrimSpace(n.ID))
+		if seenNotif[key] {
+			return fmt.Errorf("duplicate notification id %q", n.ID)
+		}
+		seenNotif[key] = true
 	}
 	for name, p := range cfg.Categories {
 		if !categoryName.MatchString(name) || p.WarnDays < 0 || p.WarnDays > 36500 || p.ExpireDays < 0 || p.ExpireDays > 36500 ||

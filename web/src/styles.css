@@ -2589,3 +2589,72 @@ input.inline-pw-input {
     scroll-behavior: auto !important;
   }
 }
+
+/* ── Notifications Center ──────────────────────────────────────────────────── */
+.notif-event-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.notif-event-option {
+  align-items: flex-start;
+  padding: 10px 12px;
+  border-radius: var(--shape-sm);
+  background: var(--md-surf-low);
+  transition: background 140ms var(--ease-m3);
+}
+
+.notif-event-option:hover {
+  background: var(--md-surf-high);
+}
+
+.notif-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.notif-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: var(--shape-pill);
+  background: var(--md-surf-high);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms var(--ease-m3), color 140ms var(--ease-m3);
+}
+
+.notif-chip:hover {
+  background: var(--md-surf-highest);
+  color: var(--text-primary);
+}
+
+.notif-chip.active {
+  background: var(--brand-container);
+  color: var(--brand-on-container);
+}
+
+.notif-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--md-outline-var);
+  font-size: 12px;
+}
+
+@media (max-width: 640px) {
+  .notif-event-grid {
+    grid-template-columns: 1fr;
+  }
+}

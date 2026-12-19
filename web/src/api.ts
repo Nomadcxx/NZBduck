@@ -252,6 +252,73 @@ export interface LogEntry {
   level: string;
   message: string;
 }
+export type NotificationType =
+  | 'discord'
+  | 'ntfy'
+  | 'pushover'
+  | 'gotify'
+  | 'telegram'
+  | 'webhook'
+  | 'email'
+  | 'apprise';
+
+export type NotificationEvent =
+  | 'startup'
+  | 'add'
+  | 'complete'
+  | 'failed'
+  | 'password'
+  | 'queue_done'
+  | 'warning';
+
+export type NotificationPriority = 'default' | 'low' | 'high';
+
+export interface NotificationTelemetry {
+  last_sent_at?: number;
+  last_error?: string;
+  sent_count: number;
+  error_count: number;
+}
+
+export interface NotificationView {
+  id: string;
+  name: string;
+  type: NotificationType;
+  enabled: boolean;
+  url_masked?: string;
+  has_url: boolean;
+  has_token: boolean;
+  user_key?: string;
+  has_user_key: boolean;
+  smtp_host?: string;
+  smtp_port?: number;
+  smtp_user?: string;
+  has_smtp_pass: boolean;
+  email_from?: string;
+  email_to?: string;
+  events: NotificationEvent[];
+  categories: string[];
+  priority: NotificationPriority;
+  stats: NotificationTelemetry;
+}
+
+export interface NotificationsResponse {
+  notifications: NotificationView[];
+  legacy_notify_url: {
+    configured: boolean;
+    masked_host?: string;
+  };
+  supported_events: NotificationEvent[];
+  supported_types: NotificationType[];
+  dropped_events: number;
+}
+
+export interface NotificationTestResult {
+  ok: boolean;
+  latency_ms: number;
+  error?: string;
+}
+
 
 export interface ImportPreview {
   servers: ServerView[] | null;
@@ -259,6 +326,16 @@ export interface ImportPreview {
     name: string;
     priority?: number;
     ignored_dir?: string;
+  }> | null;
+  notifications?: Array<{
+    id: string;
+    name: string;
+    type: string;
+    enabled: boolean;
+    url_masked?: string;
+    smtp_host?: string;
+    email_to?: string;
+    events: string[];
   }> | null;
   has_api_key: boolean;
   has_nzb_key: boolean;

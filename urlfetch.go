@@ -133,6 +133,66 @@ func checkURLRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+// safeDialContext resolves hostnames and enforces SSRF checks against
+// allow_private_urls on every connection attempt.
+func safeDialContext(allowPrivate []string, dialTimeout time.Duration) func(context.Context, string, string) (net.Conn, error) {
+	al := parsePrivateAllowlist(allowPrivate)
+	dialer := &net.Dialer{Timeout: dialTimeout}
+	return func(dctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := urlLookupIPAddr(dctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, errors.New("host resolved to no addresses")
+		}
+		var checked []netip.Addr
+		for _, ipAddr := range ips {
+			addr, ok := netip.AddrFromSlice(ipAddr.IP)
+			if ok && ipAddr.Zone != "" {
+				addr = addr.WithZone(ipAddr.Zone)
+			}
+			if !ok || !al.allowed(addr, host) {
+				return nil, errBlockedURL
+			}
+			checked = append(checked, addr.Unmap())
+		}
+		var lastErr error
+		for _, addr := range checked {
+			conn, err := dialer.DialContext(dctx, network, net.JoinHostPort(addr.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+}
+
+func newSafeTransport(allowPrivate []string, headerTimeout time.Duration, disableCompression bool) *http.Transport {
+	return &http.Transport{
+		Proxy:                 nil, // Never bypass DialContext SSRF checks via env proxies.
+		DisableCompression:    disableCompression,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
+		DialContext:           safeDialContext(allowPrivate, 10*time.Second),
+	}
+}
+
+func newSafeHTTPClient(allowPrivate []string, timeout time.Duration) (*http.Client, func()) {
+	transport := newSafeTransport(allowPrivate, min(timeout, urlResponseHeaderTimeout), false)
+	client := &http.Client{
+		Transport:     transport,
+		Timeout:       timeout,
+		CheckRedirect: checkURLRedirect,
+	}
+	return client, transport.CloseIdleConnections
+}
+
 // fetchNZBURL downloads an NZB over HTTP(S) with SSRF checks on every dial and
 // redirect, bounded timeout, and bounded decoded size (maxNZBSize).
 func fetchNZBURL(ctx context.Context, rawURL string, allowPrivate []string) (string, []byte, error) {
@@ -143,47 +203,7 @@ func fetchNZBURL(ctx context.Context, rawURL string, allowPrivate []string) (str
 	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
 		return "", nil, errURLScheme
 	}
-	al := parsePrivateAllowlist(allowPrivate)
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	transport := &http.Transport{
-		Proxy:                 nil, // Never bypass DialContext SSRF checks via env proxies.
-		DisableCompression:    true,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: urlResponseHeaderTimeout,
-		DialContext: func(dctx context.Context, network, address string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(address)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := urlLookupIPAddr(dctx, host)
-			if err != nil {
-				return nil, err
-			}
-			if len(ips) == 0 {
-				return nil, errors.New("host resolved to no addresses")
-			}
-			var checked []netip.Addr
-			for _, ipAddr := range ips {
-				addr, ok := netip.AddrFromSlice(ipAddr.IP)
-				if ok && ipAddr.Zone != "" {
-					addr = addr.WithZone(ipAddr.Zone)
-				}
-				if !ok || !al.allowed(addr, host) {
-					return nil, errBlockedURL
-				}
-				checked = append(checked, addr.Unmap())
-			}
-			var lastErr error
-			for _, addr := range checked {
-				conn, err := dialer.DialContext(dctx, network, net.JoinHostPort(addr.String(), port))
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-			return nil, lastErr
-		},
-	}
+	transport := newSafeTransport(allowPrivate, urlResponseHeaderTimeout, true)
 	defer transport.CloseIdleConnections()
 
 	client := &http.Client{

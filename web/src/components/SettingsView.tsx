@@ -936,6 +936,7 @@ export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }>
   const [importServers, setImportServers] = useState(true);
   const [replaceServers, setReplaceServers] = useState(false);
   const [importCategories, setImportCategories] = useState(true);
+  const [importNotifications, setImportNotifications] = useState(true);
   const [importMisc, setImportMisc] = useState(true);
   const [importApiKey, setImportApiKey] = useState(false);
   const [importNzbKey, setImportNzbKey] = useState(false);
@@ -964,6 +965,7 @@ export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }>
       setContent(raw);
       setImportServers(!!res.servers?.length);
       setImportCategories(!!res.categories?.length);
+      setImportNotifications(!!res.notifications?.length);
       setImportMisc(source === 'sab' && (res.precheck !== undefined || !!res.rate_limit_bytes));
       setPreview(res);
     } catch (err) {
@@ -983,6 +985,7 @@ export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }>
           import_servers: importServers,
           replace_servers: replaceServers,
           import_categories: importCategories,
+          import_notifications: importNotifications,
           import_misc: importMisc,
           import_api_key: importApiKey,
           import_nzb_key: importNzbKey,
@@ -1156,6 +1159,22 @@ export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }>
             </div>
           </div>
 
+          {(preview.notifications || []).length > 0 && (
+            <div className="stat-card">
+              <div className="stat-label">Notifications discovered</div>
+              <div className="stat-value tabular">{(preview.notifications || []).length}</div>
+              <ul style={{ margin: '8px 0 0', paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {(preview.notifications || []).map((n) => (
+                  <li key={n.id} className="field-help">
+                    <strong style={{ color: 'var(--text-primary)' }}>{n.name}</strong> ({n.type})
+                    {n.url_masked ? <span className="mono"> · {n.url_masked}</span> : n.smtp_host ? <span className="mono"> · {n.smtp_host}</span> : null}
+                    {!n.enabled && ' · disabled'}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {!!preview.servers?.length && <TestAll servers={preview.servers} source={source} content={content} />}
 
           <fieldset className="field-group" disabled={busy}>
@@ -1188,6 +1207,16 @@ export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }>
               />
               <span>Import {(preview.categories || []).length} category policy entries (bind empty directories separately)</span>
             </label>
+            {(preview.notifications || []).length > 0 && (
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={importNotifications}
+                  onChange={(e) => setImportNotifications(e.target.checked)}
+                />
+                <span>Import {(preview.notifications || []).length} notification channel(s)</span>
+              </label>
+            )}
             {(preview.precheck !== undefined || !!preview.rate_limit_bytes) && (
               <label className="checkbox-row">
                 <input
@@ -1224,7 +1253,7 @@ export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }>
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy || !(importServers || importCategories || importMisc || importApiKey || importNzbKey)}
+              disabled={busy || !(importServers || importCategories || importNotifications || importMisc || importApiKey || importNzbKey)}
               onClick={() => {
                 if (needsConfirm) setConfirmOverwrite(true);
                 else executeApply();

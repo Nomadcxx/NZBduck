@@ -53,6 +53,10 @@ func watchDirOverlapsRoots(db *sql.DB, statePath, watchPath string) error {
 // after the job and original NZB commit to SQLite and only via identity-checked
 // quarantine (removeOwned). Invalid files stay untouched and warn once.
 func scanWatchDir(db *sql.DB, state *os.File, cfg config, logger *log.Logger, rejected map[string]int64) error {
+	return scanWatchDirNotify(db, state, cfg, logger, rejected, nil)
+}
+
+func scanWatchDirNotify(db *sql.DB, state *os.File, cfg config, logger *log.Logger, rejected map[string]int64, onQueued func(int64)) error {
 	if strings.TrimSpace(cfg.WatchDir) == "" {
 		return nil
 	}
@@ -74,7 +78,7 @@ func scanWatchDir(db *sql.DB, state *os.File, cfg config, logger *log.Logger, re
 	if defaultCat == "" {
 		defaultCat = "default"
 	}
-	if err := scanWatchFolder(db, state, cfg, dir, defaultCat, logger, rejected, seen); err != nil {
+	if err := scanWatchFolder(db, state, cfg, dir, defaultCat, logger, rejected, seen, onQueued); err != nil {
 		return err
 	}
 	names, err := readNames(dir)
@@ -96,7 +100,7 @@ func scanWatchDir(db *sql.DB, state *os.File, cfg config, logger *log.Logger, re
 		if err != nil {
 			continue
 		}
-		_ = scanWatchFolder(db, state, cfg, sub, cat, logger, rejected, seen)
+		_ = scanWatchFolder(db, state, cfg, sub, cat, logger, rejected, seen, onQueued)
 		sub.Close()
 	}
 	for k := range rejected {
@@ -107,7 +111,7 @@ func scanWatchDir(db *sql.DB, state *os.File, cfg config, logger *log.Logger, re
 	return nil
 }
 
-func scanWatchFolder(db *sql.DB, state *os.File, cfg config, dir *os.File, cat string, logger *log.Logger, rejected map[string]int64, seen map[string]bool) error {
+func scanWatchFolder(db *sql.DB, state *os.File, cfg config, dir *os.File, cat string, logger *log.Logger, rejected map[string]int64, seen map[string]bool, onQueued func(int64)) error {
 	names, err := readNames(dir)
 	if err != nil {
 		return err
@@ -186,6 +190,9 @@ func scanWatchFolder(db *sql.DB, state *os.File, cfg config, dir *os.File, cat s
 		delete(rejected, key)
 		if logger != nil {
 			logger.Printf("watch folder: queued job %d (%s) in category %s", id, cleanJobName(name), cat)
+		}
+		if onQueued != nil {
+			onQueued(id)
 		}
 	}
 	return nil

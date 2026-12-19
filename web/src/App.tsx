@@ -17,6 +17,7 @@ import { DiskView } from './components/DiskView';
 import { HistoryView } from './components/HistoryView';
 import { QueueView } from './components/QueueView';
 import { ServersView } from './components/ServersView';
+import { NotificationsView } from './components/NotificationsView';
 import {
   APIKeysView,
   GeneralSettingsView,
@@ -25,6 +26,7 @@ import {
 } from './components/SettingsView';
 import {
   IconAlert,
+  IconBell,
   IconClose,
   IconDisk,
   IconFolder,
@@ -50,6 +52,7 @@ type Tab =
   | 'disk'
   | 'servers'
   | 'categories'
+  | 'notifications'
   | 'settings'
   | 'keys'
   | 'logs'
@@ -71,6 +74,7 @@ const validTabs: Tab[] = [
   'disk',
   'servers',
   'categories',
+  'notifications',
   'settings',
   'keys',
   'logs',
@@ -417,6 +421,7 @@ export const App: React.FC = () => {
 
           <div className="nav-rail-divider" aria-hidden="true" />
           <div className="nav-section">System</div>
+          {navItem('notifications', 'Notifications', 'Alerts', <IconBell />)}
           {navItem('settings', 'General Settings', 'Settings', <IconSettings />)}
           {navItem('keys', 'API Keys', 'Keys', <IconKey />)}
           {navItem('logs', 'Logs', 'Logs', <IconTerminal />)}
@@ -571,6 +576,9 @@ export const App: React.FC = () => {
           {tab === 'servers' && <ServersView onNotify={notify} />}
           {tab === 'categories' && (
             <CategoriesView categories={categories} onRefresh={refreshCore} onNotify={notify} />
+          )}
+          {tab === 'notifications' && (
+            <NotificationsView categories={categories} onNotify={notify} />
           )}
           {tab === 'settings' && (
             <GeneralSettingsView onNotify={notify} onSettingsSaved={refreshCore} />

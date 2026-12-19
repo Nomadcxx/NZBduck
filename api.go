@@ -52,6 +52,10 @@ func (d *daemon) registerNativeAPI(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/servers", d.requireWrite(d.handleAPIServersPut))
 	mux.HandleFunc("POST /api/v1/servers/test", d.requireWrite(d.handleAPIServersTest))
 
+	mux.HandleFunc("GET /api/v1/notifications", d.requireRead(d.handleAPINotificationsGet))
+	mux.HandleFunc("PUT /api/v1/notifications", d.requireWrite(d.handleAPINotificationsPut))
+	mux.HandleFunc("POST /api/v1/notifications/test", d.requireWrite(d.handleAPINotificationsTest))
+
 	mux.HandleFunc("GET /api/v1/categories", d.requireRead(d.handleAPICategoriesGet))
 	mux.HandleFunc("PUT /api/v1/categories/{name}", d.requireWrite(d.handleAPICategoryPut))
 	mux.HandleFunc("POST /api/v1/categories/{name}/bind", d.requireWrite(d.handleAPICategoryBind))
@@ -451,6 +455,7 @@ func (d *daemon) handleAPIQueueAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	d.notifyJobAdded(id)
 	d.wake()
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":     id,
@@ -493,6 +498,7 @@ func (d *daemon) handleAPIQueueAddURL(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	d.notifyJobAdded(id)
 	d.wake()
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":     id,
@@ -1402,9 +1408,11 @@ func (d *daemon) handleAPIImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "unknown import action")
 		return
 	}
-	var added, skipped int
+	var added, skipped, notifsAdded int
 	if err := d.updateConfig(func(c *config) (err error) {
+		before := len(c.Notifications)
 		added, skipped, err = applySABImportConfig(c, parsed, req.sabImportOptions)
+		notifsAdded = len(c.Notifications) - before
 		return err
 	}); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -1414,6 +1422,7 @@ func (d *daemon) handleAPIImport(w http.ResponseWriter, r *http.Request) {
 		"status":   true,
 		"servers":  added,
 		"skipped":  skipped,
+		"notifications": notifsAdded,
 		"warnings": parsed.Warnings,
 	})
 }

@@ -356,3 +356,17 @@ export const IconRailExpand: React.FC<IconProps> = ({ size = 17, className }) =>
     <path d="m13 9 3 3-3 3" />
   </svg>
 );
+
+export const IconBell: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg {...base(size, className)}>
+    <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
+    <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+  </svg>
+);
+
+export const IconSend: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...base(size, className)}>
+    <path d="m22 2-7 20-4-9-9-4Z" />
+    <path d="M22 2 11 13" />
+  </svg>
+);

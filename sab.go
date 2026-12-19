@@ -230,6 +230,7 @@ func (d *daemon) sabAddFile(w http.ResponseWriter, r *http.Request) {
 		sabError(w, err.Error())
 		return
 	}
+	d.notifyJobAdded(id)
 	d.wake()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  true,
@@ -261,6 +262,7 @@ func (d *daemon) sabAddURL(w http.ResponseWriter, r *http.Request) {
 		sabError(w, err.Error())
 		return
 	}
+	d.notifyJobAdded(id)
 	d.wake()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  true,

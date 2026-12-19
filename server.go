@@ -45,6 +45,7 @@ type daemon struct {
 	tracker       *runtimeTracker
 	logs          *logBuffer
 	loginLimiter  *loginRateLimiter
+	notifier      *notifier
 	wakeCh        chan struct{}
 	workerRunning atomic.Bool
 	httpMux       *http.ServeMux
@@ -68,11 +69,14 @@ func newDaemon(db *sql.DB, stateDir *os.File, statePath string, root *os.File, c
 		return nil, err
 	}
 	d.syncLogSecretsLocked()
+	d.notifier = newNotifier(d.snapshot, d.logs)
+	d.tracker.setNotifier(d.emitNotification)
 	d.buildRoutes()
 	return d, nil
 }
 
 func (d *daemon) close() {
+	d.notifier.close()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, dest := range d.boundRoots {
@@ -106,6 +110,35 @@ func (d *daemon) wakeCleanup() {
 	d.wake()
 }
 
+func (d *daemon) emitNotification(ev notifyEvent) {
+	if d.notifier != nil {
+		d.notifier.emit(ev)
+	}
+}
+
+func (d *daemon) notifyJobAdded(id int64) {
+	if d.notifier == nil {
+		return
+	}
+	var name, cat string
+	var bytes int64
+	if err := d.db.QueryRow("SELECT name,category,bytes FROM jobs WHERE id=?", id).Scan(&name, &cat, &bytes); err != nil {
+		return
+	}
+	title := cleanDisplayTitle(name)
+	d.emitNotification(notifyEvent{
+		Type:     "add",
+		Title:    "NZB queued: " + title,
+		Message:  buildJobAddedMessage(title, cat, bytes),
+		Severity: "info",
+		JobID:    id,
+		JobName:  title,
+		Category: cat,
+		Bytes:    bytes,
+		Status:   "queued",
+	})
+}
+
 func (d *daemon) snapshot() (*os.File, config) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -126,6 +159,19 @@ func (d *daemon) syncLogSecretsLocked() {
 	for _, s := range d.cfg.Servers {
 		if s.Password != "" {
 			secrets = append(secrets, s.Password)
+		}
+	}
+	if d.cfg.NotifyURL != "" {
+		secrets = append(secrets, d.cfg.NotifyURL)
+	}
+	for _, n := range d.cfg.Notifications {
+		for _, sec := range []string{n.URL, n.Token, n.SMTPPass} {
+			if sec != "" {
+				secrets = append(secrets, sec)
+			}
+		}
+		if isSecretUserKey(n.Type) && n.UserKey != "" {
+			secrets = append(secrets, n.UserKey)
 		}
 	}
 	d.logs.setSecrets(secrets...)
@@ -233,6 +279,13 @@ func (d *daemon) updateConfig(fn func(*config) error) error {
 	}
 	next.Servers = append([]serverConfig(nil), next.Servers...)
 	next.AllowPrivateURLs = append([]string(nil), next.AllowPrivateURLs...)
+	if len(next.Notifications) > 0 {
+		copied := make([]notificationConfig, len(next.Notifications))
+		for i, n := range next.Notifications {
+			copied[i] = n.clone()
+		}
+		next.Notifications = copied
+	}
 	if err := fn(&next); err != nil {
 		return err
 	}
@@ -966,6 +1019,13 @@ func runDaemon(ctx context.Context, db *sql.DB, stateDir *os.File, statePath str
 	stopNotify := startSystemdNotify(ctx, logger)
 	defer stopNotify()
 	go d.alertLoop(ctx, logger)
+	d.emitNotification(notifyEvent{
+		Type:     "startup",
+		Title:    "NZBduck started",
+		Message:  fmt.Sprintf("NZBduck daemon started and is listening on %s.", strings.Join(bound, ", ")),
+		Severity: "info",
+		Status:   "running",
+	})
 
 	var runErr error
 	workerExited := false

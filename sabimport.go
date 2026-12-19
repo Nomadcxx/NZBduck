@@ -32,16 +32,61 @@ type sabImportCategory struct {
 	IgnoredDir string `json:"ignored_dir,omitempty"`
 }
 
+type sabImportNotification struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Type        string   `json:"type"`
+	Enabled     bool     `json:"enabled"`
+	URL         string   `json:"-"`
+	URLMasked   string   `json:"url_masked,omitempty"`
+	HasURL      bool     `json:"has_url"`
+	Token       string   `json:"-"`
+	HasToken    bool     `json:"has_token"`
+	UserKey     string   `json:"-"`
+	HasUserKey  bool     `json:"has_user_key"`
+	SMTPHost    string   `json:"smtp_host,omitempty"`
+	SMTPPort    int      `json:"smtp_port,omitempty"`
+	SMTPUser    string   `json:"smtp_user,omitempty"`
+	SMTPPass    string   `json:"-"`
+	HasSMTPPass bool     `json:"has_smtp_pass"`
+	EmailFrom   string   `json:"email_from,omitempty"`
+	EmailTo     string   `json:"email_to,omitempty"`
+	Events      []string `json:"events"`
+	Priority    string   `json:"priority,omitempty"`
+}
+
+func (n sabImportNotification) config() notificationConfig {
+	en := n.Enabled
+	return notificationConfig{
+		ID:        n.ID,
+		Name:      n.Name,
+		Type:      n.Type,
+		Enabled:   &en,
+		URL:       n.URL,
+		Token:     n.Token,
+		UserKey:   n.UserKey,
+		SMTPHost:  n.SMTPHost,
+		SMTPPort:  n.SMTPPort,
+		SMTPUser:  n.SMTPUser,
+		SMTPPass:  n.SMTPPass,
+		EmailFrom: n.EmailFrom,
+		EmailTo:   n.EmailTo,
+		Events:    append([]string(nil), n.Events...),
+		Priority:  n.Priority,
+	}
+}
+
 type sabImportResult struct {
-	Servers    []sabImportServer   `json:"servers"`
-	Categories []sabImportCategory `json:"categories"`
-	HasAPIKey  bool                `json:"has_api_key"`
-	HasNZBKey  bool                `json:"has_nzb_key"`
-	APIKey     string              `json:"-"`
-	NZBKey     string              `json:"-"`
-	Precheck   *bool               `json:"precheck,omitempty"`
-	RateLimit  int64               `json:"rate_limit_bytes,omitempty"`
-	Warnings   []string            `json:"warnings,omitempty"`
+	Servers       []sabImportServer       `json:"servers"`
+	Categories    []sabImportCategory     `json:"categories"`
+	Notifications []sabImportNotification `json:"notifications,omitempty"`
+	HasAPIKey     bool                    `json:"has_api_key"`
+	HasNZBKey     bool                    `json:"has_nzb_key"`
+	APIKey        string                  `json:"-"`
+	NZBKey        string                  `json:"-"`
+	Precheck      *bool                   `json:"precheck,omitempty"`
+	RateLimit     int64                   `json:"rate_limit_bytes,omitempty"`
+	Warnings      []string                `json:"warnings,omitempty"`
 }
 
 func validImportedKey(k string) bool {
@@ -56,9 +101,71 @@ func validImportedKey(k string) bool {
 	return true
 }
 
+func decodeSABSecret(raw string) (string, error) {
+	if encoded, ok := strings.CutPrefix(raw, "!!!encoded!!!"); ok {
+		b, err := hex.DecodeString(encoded)
+		if err != nil {
+			return "", errors.New("invalid encoded SABnzbd secret")
+		}
+		var decoded strings.Builder
+		for _, ch := range b {
+			decoded.WriteRune(rune(ch))
+		}
+		return decoded.String(), nil
+	}
+	return raw, nil
+}
+
+func sabIniBool(raw string) bool {
+	v := strings.TrimSpace(raw)
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+}
+
+func parseSABNotifyEvents(m map[string]string, prefix string) []string {
+	type mapping struct {
+		key   string
+		event string
+	}
+	checks := []mapping{
+		{prefix + "startup", "startup"},
+		{prefix + "download", "add"},
+		{prefix + "complete", "complete"},
+		{prefix + "failed", "failed"},
+		{prefix + "queue_done", "queue_done"},
+		{prefix + "warning", "warning"},
+		{prefix + "error", "warning"},
+		{prefix + "disk_full", "warning"},
+		{prefix + "pp", "password"},
+		{prefix + "other", "password"},
+	}
+	foundAny := false
+	seen := map[string]bool{}
+	var events []string
+	for _, c := range checks {
+		raw, ok := m[c.key]
+		if !ok {
+			continue
+		}
+		foundAny = true
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || n == -100 {
+			continue
+		}
+		if !seen[c.event] {
+			seen[c.event] = true
+			events = append(events, c.event)
+		}
+	}
+	if !foundAny {
+		return []string{"complete", "failed", "password", "warning"}
+	}
+	return events
+}
+
 // parseSABIni parses a SABnzbd sabnzbd.ini file (ConfigObj format).
-// It imports servers, category names/priorities and optional API keys, and
-// explicitly refuses to adopt SAB's download or completion directories.
+// It imports servers, category names/priorities, notification channels, and
+// optional API keys, and explicitly refuses to adopt SAB's download or
+// completion directories.
 func parseSABIni(content string) (sabImportResult, error) {
 	if len(content) > 2<<20 {
 		return sabImportResult{}, errors.New("sabnzbd.ini exceeds 2 MiB")
@@ -71,6 +178,10 @@ func parseSABIni(content string) (sabImportResult, error) {
 	categories := map[string]map[string]string{}
 	var catOrder []string
 	misc := map[string]string{}
+	ntfySec := map[string]string{}
+	pushoverSec := map[string]string{}
+	appriseSec := map[string]string{}
+	emailSec := map[string]string{}
 
 	sc := bufio.NewScanner(strings.NewReader(content))
 	sc.Buffer(make([]byte, 64*1024), 512*1024)
@@ -124,6 +235,14 @@ func parseSABIni(content string) (sabImportResult, error) {
 			if subsection != "" {
 				categories[subsection][k] = v
 			}
+		case "ntfy":
+			ntfySec[k] = v
+		case "pushover":
+			pushoverSec[k] = v
+		case "apprise":
+			appriseSec[k] = v
+		case "email":
+			emailSec[k] = v
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -147,7 +266,7 @@ func parseSABIni(content string) (sabImportResult, error) {
 		}
 	}
 	if v, ok := misc["pre_check"]; ok {
-		b := v == "1" || strings.EqualFold(v, "true")
+		b := sabIniBool(v)
 		res.Precheck = &b
 	}
 	if bw := strings.TrimSpace(misc["bandwidth_max"]); bw != "" {
@@ -193,7 +312,7 @@ func parseSABIni(content string) (sabImportResult, error) {
 		}
 		ssl := m["ssl"] != "0" && !strings.EqualFold(m["ssl"], "false")
 		enabled := m["enable"] != "0" && !strings.EqualFold(m["enable"], "false")
-		optional := m["optional"] == "1" || strings.EqualFold(m["optional"], "true")
+		optional := sabIniBool(m["optional"])
 		name := strings.TrimSpace(m["displayname"])
 		if name == "" {
 			name = strings.TrimSpace(m["name"])
@@ -202,17 +321,9 @@ func parseSABIni(content string) (sabImportResult, error) {
 			name = key
 		}
 		user := m["username"]
-		pass := m["password"]
-		if encoded, ok := strings.CutPrefix(pass, "!!!encoded!!!"); ok {
-			raw, err := hex.DecodeString(encoded)
-			if err != nil {
-				return res, errors.New("invalid encoded SABnzbd password")
-			}
-			var decoded strings.Builder
-			for _, b := range raw {
-				decoded.WriteRune(rune(b))
-			}
-			pass = decoded.String()
+		pass, err := decodeSABSecret(m["password"])
+		if err != nil {
+			return res, errors.New("invalid encoded SABnzbd password")
 		}
 		plaintext := !ssl
 		if plaintext && user != "" {
@@ -263,8 +374,199 @@ func parseSABIni(content string) (sabImportResult, error) {
 		})
 	}
 
-	if len(res.Servers) == 0 && len(res.Categories) == 0 && !res.HasAPIKey && !res.HasNZBKey {
-		return res, errors.New("no SABnzbd servers, categories or API keys found in INI")
+	takenNotifIDs := map[string]bool{}
+	addImportedNotification := func(n sabImportNotification) {
+		n.ID = makeNotificationID(n.ID, n.Type, takenNotifIDs)
+		if err := validateNotification(len(res.Notifications), n.config()); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("Skipped SAB %s notification: %v", n.Type, err))
+			return
+		}
+		n.URLMasked = maskNotificationURL(n.URL)
+		n.HasURL = n.URL != ""
+		n.HasToken = n.Token != ""
+		n.HasUserKey = n.UserKey != ""
+		n.HasSMTPPass = n.SMTPPass != ""
+		res.Notifications = append(res.Notifications, n)
+	}
+
+	// [ntfy]
+	if len(ntfySec) > 0 {
+		server := strings.TrimSpace(ntfySec["ntfy_server"])
+		topic := strings.TrimSpace(ntfySec["ntfy_topic"])
+		targetURL := server
+		if topic != "" {
+			if targetURL == "" {
+				targetURL = "https://ntfy.sh"
+			}
+			targetURL = strings.TrimRight(targetURL, "/") + "/" + strings.TrimLeft(topic, "/")
+		}
+		if targetURL != "" {
+			tok := strings.TrimSpace(ntfySec["ntfy_token"])
+			user := strings.TrimSpace(ntfySec["ntfy_username"])
+			if tok == "" {
+				if pass, err := decodeSABSecret(ntfySec["ntfy_password"]); err == nil && pass != "" {
+					tok = pass
+				}
+			} else {
+				user = ""
+			}
+			addImportedNotification(sabImportNotification{
+				ID:       "sab-ntfy",
+				Name:     "SABnzbd ntfy",
+				Type:     "ntfy",
+				Enabled:  sabIniBool(ntfySec["ntfy_enable"]),
+				URL:      targetURL,
+				Token:    tok,
+				UserKey:  user,
+				Events:   parseSABNotifyEvents(ntfySec, "ntfy_prio_"),
+				Priority: "default",
+			})
+		}
+	}
+
+	// [pushover]
+	if len(pushoverSec) > 0 {
+		tok := strings.TrimSpace(pushoverSec["pushover_token"])
+		uk := strings.TrimSpace(pushoverSec["pushover_userkey"])
+		if tok != "" && uk != "" {
+			addImportedNotification(sabImportNotification{
+				ID:       "sab-pushover",
+				Name:     "SABnzbd Pushover",
+				Type:     "pushover",
+				Enabled:  sabIniBool(pushoverSec["pushover_enable"]),
+				Token:    tok,
+				UserKey:  uk,
+				Events:   parseSABNotifyEvents(pushoverSec, "pushover_prio_"),
+				Priority: "default",
+			})
+		} else if sabIniBool(pushoverSec["pushover_enable"]) {
+			res.Warnings = append(res.Warnings, "Skipped SAB [pushover] notification: missing pushover_token or pushover_userkey.")
+		}
+	}
+
+	// [apprise]
+	if len(appriseSec) > 0 {
+		enabled := sabIniBool(appriseSec["apprise_enable"])
+		events := parseSABNotifyEvents(appriseSec, "apprise_prio_")
+		serverURL := strings.TrimSpace(appriseSec["apprise_server"])
+		if serverURL == "" {
+			serverURL = strings.TrimSpace(appriseSec["apprise_url"])
+		}
+		rawURLs := strings.FieldsFunc(appriseSec["apprise_urls"], func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\t' || r == '\n'
+		})
+		var otherApprise []string
+		for _, entry := range rawURLs {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			lower := strings.ToLower(entry)
+			switch {
+			case strings.HasPrefix(lower, "discord://"):
+				parts := strings.Split(strings.TrimPrefix(entry[len("discord://"):], "/"), "/")
+				if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
+					addImportedNotification(sabImportNotification{
+						ID:       "sab-discord",
+						Name:     "SABnzbd Discord",
+						Type:     "discord",
+						Enabled:  enabled,
+						URL:      "https://discord.com/api/webhooks/" + parts[0] + "/" + parts[1],
+						Events:   events,
+						Priority: "default",
+					})
+				} else {
+					otherApprise = append(otherApprise, entry)
+				}
+			case strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://"):
+				if serverURL == "" {
+					serverURL = entry
+				} else {
+					otherApprise = append(otherApprise, entry)
+				}
+			default:
+				otherApprise = append(otherApprise, entry)
+			}
+		}
+		if serverURL != "" {
+			addImportedNotification(sabImportNotification{
+				ID:       "sab-apprise",
+				Name:     "SABnzbd Apprise",
+				Type:     "apprise",
+				Enabled:  enabled,
+				URL:      serverURL,
+				UserKey:  strings.Join(otherApprise, ","),
+				Events:   events,
+				Priority: "default",
+			})
+		} else if len(otherApprise) > 0 {
+			res.Warnings = append(res.Warnings, "SABnzbd [apprise] uses local apprise URLs without an HTTP Apprise API server; configure an Apprise API endpoint under Notifications.")
+		}
+	}
+
+	// Email (from [misc] email_* or optional [email] section)
+	emailMerged := map[string]string{}
+	for _, k := range []string{"email_server", "email_to", "email_from", "email_account", "email_pwd", "email_endjob", "email_full"} {
+		if v, ok := misc[k]; ok && v != "" {
+			emailMerged[k] = v
+		}
+	}
+	for k, v := range emailSec {
+		if v != "" {
+			emailMerged[k] = v
+		}
+	}
+	emailSrv := strings.TrimSpace(emailMerged["email_server"])
+	emailFrom := strings.TrimSpace(emailMerged["email_from"])
+	emailTo := strings.TrimSpace(emailMerged["email_to"])
+	if emailSrv != "" && emailFrom != "" && emailTo != "" {
+		smtpHost := emailSrv
+		smtpPort := 587
+		if h, p, err := net.SplitHostPort(emailSrv); err == nil && h != "" {
+			smtpHost = h
+			if pn, perr := strconv.Atoi(p); perr == nil && pn > 0 && pn <= 65535 {
+				smtpPort = pn
+			}
+		}
+		smtpPass, err := decodeSABSecret(emailMerged["email_pwd"])
+		if err != nil {
+			res.Warnings = append(res.Warnings, "Skipped SAB email notification: invalid encoded email_pwd.")
+		} else {
+			endJob := strings.TrimSpace(emailMerged["email_endjob"])
+			fullWarn := sabIniBool(emailMerged["email_full"])
+			var events []string
+			switch endJob {
+			case "1":
+				events = append(events, "complete", "failed")
+			case "2":
+				events = append(events, "failed")
+			}
+			if fullWarn {
+				events = append(events, "warning")
+			}
+			enabled := len(events) > 0
+			if len(events) == 0 {
+				events = []string{"complete", "failed", "warning"}
+			}
+			addImportedNotification(sabImportNotification{
+				ID:        "sab-email",
+				Name:      "SABnzbd Email",
+				Type:      "email",
+				Enabled:   enabled,
+				SMTPHost:  smtpHost,
+				SMTPPort:  smtpPort,
+				SMTPUser:  strings.TrimSpace(emailMerged["email_account"]),
+				SMTPPass:  smtpPass,
+				EmailFrom: emailFrom,
+				EmailTo:   emailTo,
+				Events:    events,
+				Priority:  "default",
+			})
+		}
+	}
+
+	if len(res.Servers) == 0 && len(res.Categories) == 0 && len(res.Notifications) == 0 && !res.HasAPIKey && !res.HasNZBKey {
+		return res, errors.New("no SABnzbd servers, categories, notifications or API keys found in INI")
 	}
 	return res, nil
 }
@@ -305,12 +607,13 @@ func parseSpeedValue(raw string) (int64, error) {
 }
 
 type sabImportOptions struct {
-	ImportServers    bool `json:"import_servers"`
-	ReplaceServers   bool `json:"replace_servers"`
-	ImportCategories bool `json:"import_categories"`
-	ImportAPIKey     bool `json:"import_api_key"`
-	ImportNZBKey     bool `json:"import_nzb_key"`
-	ImportMisc       bool `json:"import_misc"`
+	ImportServers       bool `json:"import_servers"`
+	ReplaceServers      bool `json:"replace_servers"`
+	ImportCategories    bool `json:"import_categories"`
+	ImportNotifications bool `json:"import_notifications"`
+	ImportAPIKey        bool `json:"import_api_key"`
+	ImportNZBKey        bool `json:"import_nzb_key"`
+	ImportMisc          bool `json:"import_misc"`
 }
 
 // applySABImportConfig returns how many servers it added and skipped. A server
@@ -326,6 +629,13 @@ func applySABImportConfig(cfg *config, parsed sabImportResult, opts sabImportOpt
 			copied[k] = v
 		}
 		next.Categories = copied
+	}
+	if len(next.Notifications) > 0 {
+		copied := make([]notificationConfig, len(next.Notifications))
+		for i, n := range next.Notifications {
+			copied[i] = n.clone()
+		}
+		next.Notifications = copied
 	}
 	if opts.ImportServers && len(parsed.Servers) > 0 {
 		var servers []serverConfig
@@ -355,6 +665,30 @@ func applySABImportConfig(cfg *config, parsed sabImportResult, opts sabImportOpt
 				pol.Priority = *c.Priority
 			}
 			next.Categories[c.Name] = pol
+		}
+	}
+	if opts.ImportNotifications && len(parsed.Notifications) > 0 {
+		seenID := map[string]bool{}
+		seenKey := map[string]bool{}
+		notifIdentity := func(n notificationConfig) string {
+			return strings.ToLower(n.Type) + "\x00" + strings.ToLower(strings.TrimSpace(n.Name))
+		}
+		for _, existing := range next.Notifications {
+			seenID[strings.ToLower(existing.ID)] = true
+			seenKey[notifIdentity(existing)] = true
+		}
+		for _, imp := range parsed.Notifications {
+			nc := imp.config()
+			if seenKey[notifIdentity(nc)] {
+				continue
+			}
+			if seenID[strings.ToLower(nc.ID)] {
+				nc.ID = makeNotificationID(nc.ID, nc.Type, seenID)
+			} else {
+				seenID[strings.ToLower(nc.ID)] = true
+			}
+			seenKey[notifIdentity(nc)] = true
+			next.Notifications = append(next.Notifications, nc)
 		}
 	}
 	if opts.ImportAPIKey && parsed.APIKey != "" {

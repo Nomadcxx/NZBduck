@@ -39,6 +39,8 @@ type worker struct {
 	watchRejected      map[string]int64
 	postDigestsAttempt int64
 	postDigests        map[string][16]byte
+	hadActiveWork      bool
+	notifiedPassword   map[int64]bool
 }
 
 // serve downloads one job at a time until ctx ends. It owns the roots and
@@ -53,7 +55,9 @@ func serveManaged(ctx context.Context, db *sql.DB, root, state *os.File, cfg con
 	w := &worker{
 		ctx: ctx, state: state, db: db, root: root, cfg: cfg,
 		log: log.New(out, "", log.LstdFlags), tidied: time.Now(),
-		tracker: tracker, reload: reload, wake: wake, watchRejected: map[string]int64{},
+		tracker: tracker, reload: reload, wake: wake,
+		watchRejected:    map[string]int64{},
+		notifiedPassword: map[int64]bool{},
 	}
 	defer func() {
 		if w.post != 0 {
@@ -108,6 +112,7 @@ func serveManaged(ctx context.Context, db *sql.DB, root, state *os.File, cfg con
 				return err
 			}
 			if err == nil {
+				w.hadActiveWork = true
 				j.tracker = w.tracker
 				w.log.Printf("job %d: attempt %d started", j.id, j.attempt)
 				// A different job can win dispatch during the cooldown.
@@ -123,6 +128,8 @@ func serveManaged(ctx context.Context, db *sql.DB, root, state *os.File, cfg con
 					w.tracker.setLowSpace(admitAfter)
 				}
 				w.report(j.id, err)
+				w.notifyJobOutcome(j.id)
+				w.checkQueueDone()
 				continue
 			}
 		}
@@ -234,6 +241,122 @@ func (w *worker) report(id int64, err error) {
 	}
 }
 
+func (w *worker) emitNotification(ev notifyEvent) {
+	w.tracker.emitNotify(ev)
+}
+
+func (w *worker) notifyJobAdded(id int64) {
+	if w.tracker == nil {
+		return
+	}
+	var name, cat string
+	var bytes int64
+	if err := w.db.QueryRow("SELECT name,category,bytes FROM jobs WHERE id=?", id).Scan(&name, &cat, &bytes); err != nil {
+		return
+	}
+	title := cleanDisplayTitle(name)
+	w.emitNotification(notifyEvent{
+		Type:     "add",
+		Title:    "NZB queued: " + title,
+		Message:  buildJobAddedMessage(title, cat, bytes),
+		Severity: "info",
+		JobID:    id,
+		JobName:  title,
+		Category: cat,
+		Bytes:    bytes,
+		Status:   "queued",
+	})
+}
+
+func (w *worker) notifyJobOutcome(id int64) {
+	if w.tracker == nil {
+		return
+	}
+	var name, cat, state, reason string
+	var bytes, attempt, pwUntil, dlSecs, ppSecs int64
+	err := w.db.QueryRow(`SELECT j.name,j.category,j.state,j.bytes,j.reason,j.attempt,
+		coalesce(j.password_until,0),coalesce(a.download_seconds,0),coalesce(a.postproc_seconds,0)
+		FROM jobs j LEFT JOIN attempts a ON a.id=j.attempt WHERE j.id=?`, id).
+		Scan(&name, &cat, &state, &bytes, &reason, &attempt, &pwUntil, &dlSecs, &ppSecs)
+	if err != nil {
+		return
+	}
+	title := cleanDisplayTitle(name)
+	switch state {
+	case "completed", "claimed":
+		delete(w.notifiedPassword, attempt)
+		duration := dlSecs + ppSecs
+		status := "published"
+		if state == "claimed" {
+			status = "handed off to library"
+		} else if w.cfg.rules(cat).Library != "" {
+			status = "published (library handoff pending)"
+		}
+		w.emitNotification(notifyEvent{
+			Type:            "complete",
+			Title:           "Download complete: " + title,
+			Message:         buildJobCompleteMessage(title, cat, bytes, duration, status),
+			Severity:        "success",
+			JobID:           id,
+			JobName:         title,
+			Category:        cat,
+			Bytes:           bytes,
+			DurationSeconds: duration,
+			Status:          status,
+		})
+	case "failed":
+		delete(w.notifiedPassword, attempt)
+		w.emitNotification(notifyEvent{
+			Type:     "failed",
+			Title:    "Download failed: " + title,
+			Message:  buildJobFailedMessage(title, cat, reason),
+			Severity: "error",
+			JobID:    id,
+			JobName:  title,
+			Category: cat,
+			Bytes:    bytes,
+			Status:   "failed",
+			Reason:   reason,
+		})
+	case "held":
+		if pwUntil > 0 && !w.notifiedPassword[attempt] {
+			w.notifiedPassword[attempt] = true
+			w.emitNotification(notifyEvent{
+				Type:     "password",
+				Title:    "Password required: " + title,
+				Message:  buildJobPasswordMessage(title, cat, pwUntil),
+				Severity: "warning",
+				JobID:    id,
+				JobName:  title,
+				Category: cat,
+				Bytes:    bytes,
+				Status:   "password_required",
+				Reason:   reason,
+			})
+		}
+	}
+}
+
+func (w *worker) checkQueueDone() {
+	if !w.hadActiveWork || w.post != 0 {
+		return
+	}
+	var active int
+	if err := w.db.QueryRow(`SELECT count(*) FROM jobs WHERE state IN ('waiting','checking','downloading','verifying','repairing','extracting','publishing')`).Scan(&active); err != nil {
+		return
+	}
+	if active == 0 {
+		w.hadActiveWork = false
+		w.emitNotification(notifyEvent{
+			Type:     "queue_done",
+			Title:    "Queue completed",
+			Message:  "All active downloads and post-processing jobs have finished.",
+			Severity: "success",
+			Status:   "idle",
+		})
+	}
+}
+
 // tidy retries pending cleanup when due, scans watch_dir and applies client
 // requests for jobs other than the active one.
 func (w *worker) tidy(active int64) error {
@@ -244,9 +367,11 @@ func (w *worker) tidy(active int64) error {
 		select {
 		case err := <-w.finished:
 			w.cancel()
-			w.report(w.post, err)
+			finishedID := w.post
+			w.report(finishedID, err)
 			w.post, w.postRoot = 0, nil
 			w.tracker.setPostJob(0)
+			w.notifyJobOutcome(finishedID)
 			// Reconcile now so a failure retries and a library handoff runs.
 			w.tidied = time.Time{}
 		default:
@@ -260,7 +385,7 @@ func (w *worker) tidy(active int64) error {
 		}
 	}
 	if w.cfg.WatchDir != "" {
-		if err := scanWatchDir(w.db, w.state, w.cfg, w.log, w.watchRejected); err != nil {
+		if err := scanWatchDirNotify(w.db, w.state, w.cfg, w.log, w.watchRejected, w.notifyJobAdded); err != nil {
 			w.tracker.setWatchError(err)
 		} else {
 			w.tracker.setWatchError(nil)
@@ -270,7 +395,7 @@ func (w *worker) tidy(active int64) error {
 		if err := reconcile(w.db, w.root, w.cfg, w.post); err != nil {
 			return err
 		}
-		if err := reconcileOutputs(w.db, w.root, w.cfg, w.post); err != nil {
+		if err := reconcileOutputsNotify(w.db, w.root, w.cfg, w.post, w.notifyJobOutcome); err != nil {
 			return err
 		}
 		if err := pruneRetainedNZBs(w.db, w.cfg.nzbRetentionDays()); err != nil {
@@ -286,11 +411,13 @@ func (w *worker) tidy(active int64) error {
 	}
 	j, err := ready(w.db, w.root, w.state, w.cfg, 0, active, false)
 	if err == sql.ErrNoRows {
+		w.checkQueueDone()
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	w.hadActiveWork = true
 	ctx, cancel := context.WithCancel(w.ctx)
 	done := make(chan error, 1)
 	if j.attempt == w.postDigestsAttempt {
