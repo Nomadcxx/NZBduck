@@ -11,7 +11,7 @@ optdepends=('par2cmdline-turbo: faster SIMD PAR2 verification and repair')
 makedepends=('go>=1.26' 'nodejs' 'npm' 'gcc')
 options=('!lto' '!debug')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('4b25b6c4e8f7be2b3dab23050c01e7dccfb1c448ad60b59b5aa3b2b7f78c3326')
 
 build() {
   cd "${srcdir}/NZBduck-${pkgver}"
