@@ -22,20 +22,21 @@ var (
 )
 
 type worker struct {
-	db            *sql.DB
-	root          *os.File
-	cfg           config
-	log           *log.Logger
-	tidied        time.Time
-	ctx           context.Context
-	state         *os.File
-	post          int64
-	cancel        context.CancelFunc
-	finished      chan error
-	tracker       *runtimeTracker
-	reload        func() (*os.File, config)
-	wake          <-chan struct{}
-	watchRejected map[string]int64
+	db                 *sql.DB
+	root               *os.File
+	cfg                config
+	log                *log.Logger
+	tidied             time.Time
+	ctx                context.Context
+	state              *os.File
+	post               int64
+	postRoot           *os.File
+	cancel             context.CancelFunc
+	finished           chan error
+	tracker            *runtimeTracker
+	reload             func() (*os.File, config)
+	wake               <-chan struct{}
+	watchRejected      map[string]int64
 	postDigestsAttempt int64
 	postDigests        map[string][16]byte
 }
@@ -166,7 +167,10 @@ func (w *worker) supervise(ctx context.Context, j download, n *nzb) error {
 			request = curReq
 		}
 		if rootErr == nil {
-			rootErr = checkRoot(w.db, w.root)
+			rootErr = checkRoot(w.db, j.root)
+			if rootErr == nil && j.root != w.root {
+				rootErr = checkRoot(w.db, w.root)
+			}
 		}
 		if !globalPaused {
 			if paused, _ := getGlobalPause(w.db); paused {
@@ -241,7 +245,7 @@ func (w *worker) tidy(active int64) error {
 		case err := <-w.finished:
 			w.cancel()
 			w.report(w.post, err)
-			w.post = 0
+			w.post, w.postRoot = 0, nil
 			w.tracker.setPostJob(0)
 			// Reconcile now so a failure retries and a library handoff runs.
 			w.tidied = time.Time{}
@@ -250,7 +254,7 @@ func (w *worker) tidy(active int64) error {
 			if err := w.db.QueryRow("SELECT request FROM jobs WHERE id=?", w.post).Scan(&request); err != nil {
 				return err
 			}
-			if request != "" || checkRoot(w.db, w.root) != nil {
+			if request != "" || checkRoot(w.db, w.root) != nil || (w.postRoot != nil && w.postRoot != w.root && checkRoot(w.db, w.postRoot) != nil) {
 				w.cancel()
 			}
 		}
@@ -263,7 +267,7 @@ func (w *worker) tidy(active int64) error {
 		}
 	}
 	if time.Since(w.tidied) >= tidyEvery || w.tracker.takeCleanupRequested() {
-		if err := reconcile(w.db, w.root, w.post); err != nil {
+		if err := reconcile(w.db, w.root, w.cfg, w.post); err != nil {
 			return err
 		}
 		if err := reconcileOutputs(w.db, w.root, w.cfg, w.post); err != nil {
@@ -274,7 +278,7 @@ func (w *worker) tidy(active int64) error {
 		}
 		w.tidied = time.Now()
 	}
-	if err := applyRequests(w.db, w.root, active, w.post); err != nil {
+	if err := applyRequests(w.db, w.root, w.cfg, active, w.post); err != nil {
 		return err
 	}
 	if w.post != 0 || len(w.cfg.roots) == 0 || w.ctx.Err() != nil || checkRoot(w.db, w.root) != nil {
@@ -292,7 +296,7 @@ func (w *worker) tidy(active int64) error {
 	if j.attempt == w.postDigestsAttempt {
 		j.digests, w.postDigests, w.postDigestsAttempt = w.postDigests, nil, 0
 	}
-	w.post, w.cancel, w.finished = j.id, cancel, done
+	w.post, w.postRoot, w.cancel, w.finished = j.id, j.root, cancel, done
 	w.tracker.setPostJob(j.id)
 	go func() { done <- j.process(ctx, w.cfg) }()
 	return nil
@@ -300,19 +304,19 @@ func (w *worker) tidy(active int64) error {
 
 // applyRequests carries out client requests for jobs that are not running.
 // Requests for finished or departing jobs lapse.
-func applyRequests(db *sql.DB, root *os.File, active, post int64) error {
+func applyRequests(db *sql.DB, root *os.File, cfg config, active, post int64) error {
 	type pending struct {
 		j              download
 		state, request string
 	}
-	rows, err := db.Query("SELECT id,attempt,state,request FROM jobs WHERE request!='' AND id NOT IN (?,?)", active, post)
+	rows, err := db.Query("SELECT id,attempt,category,state,request FROM jobs WHERE request!='' AND id NOT IN (?,?)", active, post)
 	if err != nil {
 		return err
 	}
 	var requests []pending
 	for rows.Next() {
 		p := pending{j: download{db: db, root: root}}
-		if err = rows.Scan(&p.j.id, &p.j.attempt, &p.state, &p.request); err != nil {
+		if err = rows.Scan(&p.j.id, &p.j.attempt, &p.j.cat, &p.state, &p.request); err != nil {
 			rows.Close()
 			return err
 		}
@@ -334,8 +338,13 @@ func applyRequests(db *sql.DB, root *os.File, active, post int64) error {
 		case p.state == "claimed" || p.state == "failed" || p.state == "discarded" || p.state == "discarding":
 			_, err = db.Exec("UPDATE jobs SET request='' WHERE id=?", p.j.id)
 		case p.request == "discard":
-			// A cleanup problem stays recorded on the attempt.
-			_, err = p.j.terminate("discarding", "discarded", "user requested discard")
+			if wRoot, werr := cfg.workRoot(p.j.cat, root); werr == nil {
+				p.j.root = wRoot
+				// A cleanup problem stays recorded on the attempt.
+				_, err = p.j.terminate("discarding", "discarded", "user requested discard")
+			} else {
+				continue
+			}
 		case p.request == "pause" && p.state != "verifying":
 			err = inTx(db, func(tx *sql.Tx) error {
 				var cur string

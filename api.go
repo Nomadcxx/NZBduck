@@ -269,6 +269,7 @@ func (d *daemon) handleSetup(w http.ResponseWriter, r *http.Request) {
 			Name      string `json:"name"`
 			Path      string `json:"path"`
 			StagePath string `json:"stage_path"`
+			WorkPath  string `json:"work_path"`
 		} `json:"categories"`
 	}
 	if err := decodeJSON(r, &req, 64<<10); err != nil {
@@ -315,11 +316,7 @@ func (d *daemon) handleSetup(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Path) == "" {
 			continue
 		}
-		paths := []string{c.Path}
-		if strings.TrimSpace(c.StagePath) != "" {
-			paths = append(paths, c.StagePath)
-		}
-		if err := d.bindCategoryRoot(strings.ToLower(strings.TrimSpace(c.Name)), paths); err != nil {
+		if err := d.bindCategoryRootWithWork(strings.ToLower(strings.TrimSpace(c.Name)), c.Path, c.StagePath, c.WorkPath); err != nil {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("bind %s: %v", c.Name, err))
 			return
 		}
@@ -1039,6 +1036,7 @@ type apiCategoryView struct {
 	Path      string `json:"path,omitempty"`
 	StagePath string `json:"stage_path,omitempty"`
 	Online    bool   `json:"online"`
+	WorkPath  string `json:"work_path,omitempty"`
 	Error     string `json:"error,omitempty"`
 	Policy    policy `json:"policy"`
 }
@@ -1069,9 +1067,19 @@ func (d *daemon) handleAPICategoriesGet(w http.ResponseWriter, r *http.Request) 
 			if dest.stage != nil {
 				view.StagePath = dest.stage.path
 			}
+			if dest.work != nil {
+				view.WorkPath = dest.work.path
+			}
 			if _, err := dest.out.open(); err != nil {
 				view.Online = false
 				view.Error = err.Error()
+			} else if dest.work != nil {
+				if _, werr := dest.work.open(); werr != nil {
+					view.Online = false
+					view.Error = werr.Error()
+				} else {
+					view.Online = true
+				}
 			} else {
 				view.Online = true
 			}
@@ -1091,6 +1099,10 @@ func (d *daemon) handleAPICategoryPut(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &pol, 16<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if pol.Content != "" {
+		v := pol.Content == "video"
+		pol.VideoOnly = &v
 	}
 	if err := d.updateConfig(func(c *config) error {
 		if c.Categories == nil {
@@ -1114,6 +1126,7 @@ func (d *daemon) handleAPICategoryBind(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path      string `json:"path"`
 		StagePath string `json:"stage_path"`
+		WorkPath  string `json:"work_path"`
 	}
 	if err := decodeJSON(r, &req, 8192); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -1124,16 +1137,22 @@ func (d *daemon) handleAPICategoryBind(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	paths := []string{p}
+	var sp, wp string
 	if strings.TrimSpace(req.StagePath) != "" {
-		sp, err := d.bindPathClean(req.StagePath)
+		sp, err = d.bindPathClean(req.StagePath)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		paths = append(paths, sp)
 	}
-	if err := d.bindCategoryRoot(name, paths); err != nil {
+	if strings.TrimSpace(req.WorkPath) != "" {
+		wp, err = d.bindPathClean(req.WorkPath)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if err := d.bindCategoryRootWithWork(name, p, sp, wp); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

@@ -26,25 +26,30 @@ func cleanupStatus(pending int, problem string) string {
 }
 
 // discard removes a queued job. A second discard resumes interrupted cleanup.
-func discard(db *sql.DB, root *os.File, arg string) error {
+func discard(db *sql.DB, root *os.File, cfg config, arg string) error {
 	id, err := jobID(arg)
 	if err != nil {
 		return err
 	}
 	j := download{db: db, root: root, id: id}
-	var state string
-	err = db.QueryRow("SELECT state,attempt FROM jobs WHERE id=?", id).Scan(&state, &j.attempt)
+	var state, cat string
+	err = db.QueryRow("SELECT state,attempt,category FROM jobs WHERE id=?", id).Scan(&state, &j.attempt, &cat)
 	if err == sql.ErrNoRows || state == "failed" || state == "discarded" || state == "completed" || state == "claimed" || state == "publishing" {
 		return errors.New("no such queued job")
 	}
 	if err != nil {
 		return err
 	}
+	if workRoot, werr := cfg.workRoot(cat, root); werr == nil {
+		j.root = workRoot
+	} else {
+		return werr
+	}
 	var problem error
 	if state != "discarding" {
 		problem, err = j.terminate("discarding", "discarded", "user requested discard")
 	} else {
-		problem, err = dispose(db, root, j.attempt)
+		problem, err = disposeAt(db, j.root, j.attempt)
 	}
 	return errors.Join(problem, err)
 }
@@ -69,11 +74,11 @@ func (j download) terminate(state, outcome, reason string) (problem, err error) 
 	if err != nil {
 		return nil, err
 	}
-	return dispose(j.db, j.root, j.attempt)
+	return disposeAt(j.db, j.root, j.attempt)
 }
 
 // The active post-processor owns its cleanup until the worker joins it.
-func reconcile(db *sql.DB, root *os.File, post int64) error {
+func reconcile(db *sql.DB, root *os.File, cfg config, post int64) error {
 	rows, err := db.Query("SELECT id FROM attempts WHERE "+cleanupPending+" AND job!=? ORDER BY id", post)
 	if err != nil {
 		return err
@@ -92,7 +97,7 @@ func reconcile(db *sql.DB, root *os.File, post int64) error {
 		return err
 	}
 	for _, id := range ids {
-		if _, err = dispose(db, root, id); err != nil {
+		if _, err = dispose(db, root, cfg, id); err != nil {
 			return err
 		}
 	}
@@ -102,7 +107,23 @@ func reconcile(db *sql.DB, root *os.File, post int64) error {
 // dispose runs an ended attempt's recorded cleanup. It returns a cleanup
 // problem, which stays visible on the attempt until a later run confirms
 // disposal, separately from a database error.
-func dispose(db *sql.DB, root *os.File, attempt int64) (problem, err error) {
+func dispose(db *sql.DB, root *os.File, cfg config, attempt int64) (problem, err error) {
+	var cat string
+	if err = db.QueryRow("SELECT j.category FROM attempts a JOIN jobs j ON j.id=a.job WHERE a.id=? AND "+cleanupPending, attempt).Scan(&cat); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	workRoot, werr := cfg.workRoot(cat, root)
+	if werr != nil {
+		_, err = db.Exec("UPDATE attempts SET cleanup_error=? WHERE id=?", werr.Error(), attempt)
+		return werr, err
+	}
+	return disposeAt(db, workRoot, attempt)
+}
+
+func disposeAt(db *sql.DB, root *os.File, attempt int64) (problem, err error) {
 	var workspace, directory, ramDirectory, reason string
 	err = db.QueryRow("SELECT workspace,directory,ram_directory,cleanup_reason FROM attempts WHERE id=? AND "+cleanupPending,
 		attempt).Scan(&workspace, &directory, &ramDirectory, &reason)

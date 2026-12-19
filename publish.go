@@ -375,7 +375,7 @@ func (j download) commitOutput(p publication) error {
 	if err = failpoint("published"); err != nil {
 		return err
 	}
-	problem, err := dispose(j.db, j.root, j.attempt)
+	problem, err := disposeAt(j.db, j.root, j.attempt)
 	return errors.Join(problem, err)
 }
 
@@ -549,6 +549,12 @@ func (p publication) reconcile(db *sql.DB, work *os.File, cfg config) error {
 	if d == nil {
 		return fmt.Errorf("category %s root unavailable", p.cat)
 	}
+	if d.work != nil {
+		var err error
+		if work, err = d.work.open(); err != nil {
+			return err
+		}
+	}
 	if p.at == 0 {
 		var state string
 		if err := db.QueryRow("SELECT state FROM jobs WHERE id=?", p.job).Scan(&state); err != nil {
@@ -588,7 +594,7 @@ func (p publication) reconcile(db *sql.DB, work *os.File, cfg config) error {
 	}
 	rules := cfg.rules(p.cat)
 	if !gone && rules.Library != "" {
-		if err = p.handoff(cfg, work, out, dir, rules.Library); err != nil {
+		if err = p.handoff(cfg, work, out, dir, rules.Library, rules.Content); err != nil {
 			return err
 		}
 		gone = true
@@ -680,9 +686,9 @@ func deobfuscate(files []payload, job string) bool {
 // handoff renames the verified job folder into a populated library. Only an
 // exact manifest with audio moves. A collision or any surprise leaves the
 // folder in the completion root for review, and the library is never cleaned.
-func (p publication) handoff(cfg config, work, out, dir *os.File, library string) error {
+func (p publication) handoff(cfg config, work, out, dir *os.File, library, content string) error {
 	for _, d := range cfg.roots {
-		for _, r := range []*boundRoot{d.out, d.stage} {
+		for _, r := range []*boundRoot{d.out, d.stage, d.work} {
 			if r != nil && (overlaps(r.path, library) || overlaps(library, r.path)) {
 				return errors.New("library overlaps a bound root")
 			}
@@ -695,8 +701,19 @@ func (p publication) handoff(cfg config, work, out, dir *os.File, library string
 	if !ok {
 		return errors.New("job name is not a safe library folder, needs review")
 	}
-	if !slices.ContainsFunc(p.files, func(f payload) bool { return audio.MatchString(f.name) }) {
-		return errors.New("no audio for the library, needs review")
+	switch content {
+	case "audio":
+		if !slices.ContainsFunc(p.files, func(f payload) bool { return audio.MatchString(f.name) }) {
+			return errors.New("no audio for the library, needs review")
+		}
+	case "video":
+		if !slices.ContainsFunc(p.files, func(f payload) bool { return video.MatchString(f.name) }) {
+			return errors.New("no video for the library, needs review")
+		}
+	default:
+		if len(p.files) == 0 {
+			return errors.New("no files for the library, needs review")
+		}
 	}
 	names, err := readNames(dir)
 	if err != nil {
@@ -796,6 +813,7 @@ func reconcileOutputs(db *sql.DB, work *os.File, cfg config, active int64) error
 type outputReport struct {
 	Category  string     `json:"category"`
 	Path      string     `json:"path"`
+	WorkPath  string     `json:"work_path,omitempty"`
 	Device    string     `json:"device"`
 	Available int64      `json:"available"`
 	Floor     int64      `json:"floor"`
@@ -830,21 +848,25 @@ func (d *diskReport) outputs(db *sql.DB, work, state *os.File, cfg config) error
 				return err
 			}
 		}
-		if dest.stage == nil {
-			r.Reserved = d.Reserved
-		} else if r.Reserved, err = commitments(db, r.Device, 0); err != nil {
+		if r.Reserved, err = deviceCommitments(db, r.Device, 0); err != nil {
 			return err
 		}
 		fs := d.Devices[r.Device]
 		if fs == nil {
-			fs = &filesystem{Available: r.Available, Floor: r.Floor, Reserved: r.Reserved}
+			fs = &filesystem{Available: r.Available, Floor: r.Floor, Reserved: r.Reserved, Allocated: d.workAllocated[r.Device]}
 			d.Devices[r.Device] = fs
 		} else if out != nil {
 			fs.Available = r.Available
 		}
 		rules := cfg.rules(cat)
 		private := work
-		if dest.stage != nil {
+		if dest.work != nil {
+			r.WorkPath = dest.work.path
+			private, err = dest.work.open()
+			if err != nil {
+				r.Warning = err.Error()
+			}
+		} else if dest.stage != nil {
 			private, err = dest.stage.open()
 			if err != nil {
 				r.Warning = err.Error()
@@ -891,7 +913,12 @@ func (d *diskReport) outputs(db *sql.DB, work, state *os.File, cfg config) error
 					if dir != nil {
 						known[found] = true
 						if staging && dest.stage == nil {
-							d.Unknown = slices.DeleteFunc(d.Unknown, func(n string) bool { return n == found })
+							if dest.work != nil {
+								full := filepath.Join(private.Name(), found)
+								d.workUnknown[cat] = slices.DeleteFunc(d.workUnknown[cat], func(n string) bool { return n == full })
+							} else {
+								d.Unknown = slices.DeleteFunc(d.Unknown, func(n string) bool { return n == found })
+							}
 						}
 						inside := map[string]bool{}
 						for _, f := range p.files {
@@ -934,7 +961,7 @@ func (d *diskReport) outputs(db *sql.DB, work, state *os.File, cfg config) error
 				r.Items = append(r.Items, item)
 				r.Allocated += item.Allocated
 			}
-			if root != nil && root != work {
+			if root != nil && root != work && (!staging || dest.work == nil) {
 				names, err := readNames(root)
 				if err != nil {
 					return err
@@ -946,6 +973,7 @@ func (d *diskReport) outputs(db *sql.DB, work, state *os.File, cfg config) error
 				}
 			}
 		}
+		r.Unknown = append(r.Unknown, d.workUnknown[cat]...)
 		slices.Sort(r.Unknown)
 		d.Outputs = append(d.Outputs, r)
 	}

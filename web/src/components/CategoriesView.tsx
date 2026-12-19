@@ -9,8 +9,21 @@ interface Props {
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
+type ContentMode = 'any' | 'video' | 'audio';
+type StorageMode = 'same' | 'stage' | 'work';
+
+const resolveContent = (p: CategoryPolicy): ContentMode => {
+  if (p.content === 'video' || p.content === 'audio' || p.content === 'any') {
+    return p.content;
+  }
+  if (p.video_only) return 'video';
+  if (p.library) return 'audio';
+  return 'any';
+};
+
 const defaultPolicy = (): CategoryPolicy => ({
   video_only: false,
+  content: 'any',
   detect_moves: false,
   keep_extras: true,
   keep_archives: false,
@@ -30,8 +43,10 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
   const [editErrors, setEditErrors] = useState<Record<string, string>>({});
   const [editErrorList, setEditErrorList] = useState<FormFieldError[]>([]);
   const [bindCat, setBindCat] = useState<string | null>(null);
+  const [bindMode, setBindMode] = useState<StorageMode>('same');
   const [bindPath, setBindPath] = useState('');
   const [stagePath, setStagePath] = useState('');
+  const [workPath, setWorkPath] = useState('');
   const [bindErrors, setBindErrors] = useState<Record<string, string>>({});
   const [bindErrorList, setBindErrorList] = useState<FormFieldError[]>([]);
   const [deleteCat, setDeleteCat] = useState<string | null>(null);
@@ -40,17 +55,32 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
   const bindErrRef = useRef<HTMLDivElement | null>(null);
 
   const openEditModal = (name: string, policy: CategoryPolicy, isNew: boolean) => {
+    const content = resolveContent(policy);
     setEditErrors({});
     setEditErrorList([]);
-    setEditCat({ name, policy, isNew });
+    setEditCat({
+      name,
+      policy: { ...policy, content, video_only: content === 'video' },
+      isNew,
+    });
   };
 
   const openBindModal = (name: string) => {
     setBindErrors({});
     setBindErrorList([]);
+    setBindMode('same');
     setBindPath('');
     setStagePath('');
+    setWorkPath('');
     setBindCat(name);
+  };
+
+  const setContentMode = (mode: ContentMode) => {
+    if (!editCat) return;
+    setEditCat({
+      ...editCat,
+      policy: { ...editCat.policy, content: mode, video_only: mode === 'video' },
+    });
   };
 
   const savePolicy = async (e: React.FormEvent) => {
@@ -86,11 +116,18 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
       return;
     }
 
+    const content = resolveContent(editCat.policy);
+    const payload: CategoryPolicy = {
+      ...editCat.policy,
+      content,
+      video_only: content === 'video',
+    };
+
     setBusy(true);
     try {
       await apiFetch(`/api/v1/categories/${encodeURIComponent(cleanName)}`, {
         method: 'PUT',
-        body: JSON.stringify(editCat.policy),
+        body: JSON.stringify(payload),
       });
       onNotify(`Saved policy for category "${cleanName}"`);
       setEditCat(null);
@@ -111,14 +148,20 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
     const errs: Record<string, string> = {};
     const list: FormFieldError[] = [];
     const outPath = bindPath.trim();
-    const stgPath = stagePath.trim();
+    const stgPath = bindMode === 'stage' ? stagePath.trim() : '';
+    const wrkPath = bindMode === 'work' ? workPath.trim() : '';
+
     if (!outPath || !outPath.startsWith('/')) {
       errs['bind-out-path'] = 'Enter an absolute path to an existing, empty directory (starting with /).';
       list.push({ fieldId: 'bind-out-path', message: errs['bind-out-path'] });
     }
-    if (stgPath && !stgPath.startsWith('/')) {
-      errs['bind-stage-path'] = 'Staging directory must be an absolute path starting with / (or leave blank).';
+    if (bindMode === 'stage' && (!stgPath || !stgPath.startsWith('/'))) {
+      errs['bind-stage-path'] = 'Enter an absolute path to an empty private (0700) staging directory on the destination drive.';
       list.push({ fieldId: 'bind-stage-path', message: errs['bind-stage-path'] });
+    }
+    if (bindMode === 'work' && (!wrkPath || !wrkPath.startsWith('/'))) {
+      errs['bind-work-path'] = 'Enter an absolute path to an empty private (0700) work directory on the destination drive.';
+      list.push({ fieldId: 'bind-work-path', message: errs['bind-work-path'] });
     }
     setBindErrors(errs);
     setBindErrorList(list);
@@ -131,12 +174,13 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
     try {
       await apiFetch(`/api/v1/categories/${encodeURIComponent(bindCat)}/bind`, {
         method: 'POST',
-        body: JSON.stringify({ path: outPath, stage_path: stgPath }),
+        body: JSON.stringify({ path: outPath, stage_path: stgPath, work_path: wrkPath }),
       });
       onNotify(`Bound completion root for "${bindCat}"`);
       setBindCat(null);
       setBindPath('');
       setStagePath('');
+      setWorkPath('');
       onRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Binding failed';
@@ -169,9 +213,9 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Categories &amp; Completion Roots</h1>
+          <h1 className="page-title">Categories &amp; Storage Roots</h1>
           <p className="page-desc">
-            Bind private empty completion roots and tune content rules, move detection, unclaimed warnings, and optional expiry.
+            Create any category name you want. Each category picks where it stores files, which file types it allows, and whether an importer watches it or NZBduck moves finished folders into a library.
           </p>
         </div>
         <button
@@ -186,6 +230,7 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
       <div className="grid-2">
         {categories.map((c) => {
           const canDelete = c.name !== 'default' && !c.bound;
+          const content = resolveContent(c.policy);
           return (
             <div key={c.name} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div className="card-header" style={{ marginBottom: 0 }}>
@@ -236,9 +281,10 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
               </div>
 
               {c.path && (
-                <div className="field-help mono">
+                <div className="field-help mono" style={{ overflowWrap: 'anywhere' }}>
                   Output: {c.path}
                   {c.stage_path ? <><br />Staging: {c.stage_path}</> : null}
+                  {c.work_path ? <><br />Work: {c.work_path}</> : null}
                 </div>
               )}
               {c.error && (
@@ -251,7 +297,13 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                 <span className="badge badge-muted">
                   Priority: {c.policy.priority > 0 ? 'High' : c.policy.priority < 0 ? 'Low' : 'Normal'}
                 </span>
-                {c.policy.video_only && <span className="badge badge-sky">Video only (rejects ISO/EXE)</span>}
+                {content === 'video' ? (
+                  <span className="badge badge-sky">Video only (rejects ISO/EXE)</span>
+                ) : content === 'audio' ? (
+                  <span className="badge badge-sky">Audio only (drops ISO/EXE)</span>
+                ) : (
+                  <span className="badge badge-muted">Any files</span>
+                )}
                 {c.policy.detect_moves && <span className="badge badge-violet">Move claim detection</span>}
                 {c.policy.library && (
                   <span className="badge badge-sky" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', borderRadius: 8 }}>
@@ -278,8 +330,8 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
 
       <Modal
         open={editCat !== null}
-        title={editCat?.isNew ? 'Create Category Policy' : `Edit Category "${editCat?.name || ''}"`}
-        description="Category policies control post-processing verification, importer move handoff, warnings, and optional auto-expiry."
+        title={editCat?.isNew ? 'Create Category' : `Edit Category "${editCat?.name || ''}"`}
+        description="Choose allowed file types, finished-file handoff, and cleanup rules. Works identically for any category name."
         onClose={() => setEditCat(null)}
         maxWidth={640}
       >
@@ -294,7 +346,7 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                   id="cat-name-input"
                   type="text"
                   required
-                  placeholder="anime"
+                  placeholder="games, anime, audio, books..."
                   value={editCat.name}
                   aria-invalid={Boolean(editErrors['cat-name-input']) || undefined}
                   aria-describedby={editErrors['cat-name-input'] ? 'cat-name-err' : 'cat-name-help'}
@@ -303,32 +355,50 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                 {editErrors['cat-name-input'] ? (
                   <p id="cat-name-err" className="field-error">{editErrors['cat-name-input']}</p>
                 ) : (
-                  <span id="cat-name-help" className="field-help">Lowercase letters, digits, hyphens, and underscores (1–64 chars).</span>
+                  <span id="cat-name-help" className="field-help">Any name (1–64 letters, digits, hyphens, or underscores).</span>
                 )}
               </div>
             )}
 
-            <div className="field">
-              <label htmlFor="cat-prio">Default priority</label>
-              <select
-                id="cat-prio"
-                value={String(editCat.policy.priority)}
-                onChange={(e) =>
-                  setEditCat({ ...editCat, policy: { ...editCat.policy, priority: parseInt(e.target.value, 10) } })
-                }
-              >
-                <option value="-1">Low (-1)</option>
-                <option value="0">Normal (0)</option>
-                <option value="1">High (1)</option>
-              </select>
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="cat-content">Content filter</label>
+                <select
+                  id="cat-content"
+                  value={resolveContent(editCat.policy)}
+                  onChange={(e) => setContentMode(e.target.value as ContentMode)}
+                >
+                  <option value="any">Any files (games, software, ebooks, mixed)</option>
+                  <option value="video">Video only (TV / Movies — rejects ISO/EXE)</option>
+                  <option value="audio">Audio only (Audiobooks / Music — drops ISO/EXE)</option>
+                </select>
+                <span className="field-help">
+                  Controls which files survive verification and qualify for library handoff.
+                </span>
+              </div>
+
+              <div className="field">
+                <label htmlFor="cat-prio">Default priority</label>
+                <select
+                  id="cat-prio"
+                  value={String(editCat.policy.priority)}
+                  onChange={(e) =>
+                    setEditCat({ ...editCat, policy: { ...editCat.policy, priority: parseInt(e.target.value, 10) } })
+                  }
+                >
+                  <option value="-1">Low (-1)</option>
+                  <option value="0">Normal (0)</option>
+                  <option value="1">High (1)</option>
+                </select>
+              </div>
             </div>
 
             <div className="field">
-              <label htmlFor="cat-library">Library folder</label>
+              <label htmlFor="cat-library">Library folder (optional direct handoff)</label>
               <input
                 id="cat-library"
                 type="text"
-                placeholder="/mnt/AUDIOBOOKS"
+                placeholder="/mnt/AUDIOBOOKS or /mnt/GAMES"
                 value={editCat.policy.library}
                 aria-invalid={Boolean(editErrors['cat-library']) || undefined}
                 aria-describedby={editErrors['cat-library'] ? 'cat-library-err' : 'cat-library-help'}
@@ -338,24 +408,13 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                 <p id="cat-library-err" className="field-error">{editErrors['cat-library']}</p>
               ) : (
                 <span id="cat-library-help" className="field-help">
-                  Optional. Each finished job folder with audio moves here under the job name, for Audiobookshelf.
-                  Must share the completion folder's filesystem. Name clashes stay put for review.
+                  Leave blank if an importer watches the completion folder (Plex2Jellyfin, Sonarr, Radarr, Wizarrd). Or enter an existing folder on the same filesystem to atomically move each finished release folder there under the job name (never overwrites existing folders).
                 </span>
               )}
             </div>
 
             <fieldset className="field-group">
-              <legend>Payload &amp; Cleanup Rules</legend>
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={editCat.policy.video_only}
-                  onChange={(e) =>
-                    setEditCat({ ...editCat, policy: { ...editCat.policy, video_only: e.target.checked } })
-                  }
-                />
-                <span>Require video payload &amp; reject executables / disc images</span>
-              </label>
+              <legend>Handoff &amp; Cleanup Rules</legend>
               <label className="checkbox-row">
                 <input
                   type="checkbox"
@@ -501,23 +560,53 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
 
       <Modal
         open={bindCat !== null}
-        title={`Bind Completion Root for "${bindCat || ''}"`}
-        description="NZBduck binds each category to a dedicated empty directory by filesystem device and inode before writing completed output."
+        title={`Bind Storage Root for "${bindCat || ''}"`}
+        description="Choose where this category downloads and publishes finished files. Directories must already exist and be empty."
         onClose={() => setBindCat(null)}
         maxWidth={580}
       >
         <form onSubmit={submitBind} noValidate style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <ErrorSummary errors={bindErrorList} summaryRef={bindErrRef} />
 
-          <div className="alert alert-info">
-            <IconAlert />
-            <span>
-              <strong>Cross-device staging rule:</strong> Leave Staging blank if the completion directory is on the same filesystem as your download root. If it is on another disk/mount, provide an empty private staging directory on the destination filesystem outside any Sonarr/Radarr watch path.
-            </span>
-          </div>
+          <fieldset className="field-group">
+            <legend>Storage mode</legend>
+            <label className="checkbox-row">
+              <input
+                type="radio"
+                name="bind-storage-mode"
+                checked={bindMode === 'same'}
+                onChange={() => setBindMode('same')}
+              />
+              <span>
+                <strong>Same drive as main download folder</strong> — instant atomic rename, no extra copy.
+              </span>
+            </label>
+            <label className="checkbox-row">
+              <input
+                type="radio"
+                name="bind-storage-mode"
+                checked={bindMode === 'stage'}
+                onChange={() => setBindMode('stage')}
+              />
+              <span>
+                <strong>Different drive — download on main drive, copy over</strong> — fast NVMe downloads for smaller categories (e.g. audiobooks).
+              </span>
+            </label>
+            <label className="checkbox-row">
+              <input
+                type="radio"
+                name="bind-storage-mode"
+                checked={bindMode === 'work'}
+                onChange={() => setBindMode('work')}
+              />
+              <span>
+                <strong>Different drive — download &amp; unpack directly here</strong> — ideal for large releases (games, 4K remuxes) that exceed your main drive.
+              </span>
+            </label>
+          </fieldset>
 
           <div className="field">
-            <label htmlFor="bind-out-path">Completion directory (existing, empty, owned by service user) *</label>
+            <label htmlFor="bind-out-path">Completion directory (empty, owned by service user) *</label>
             <input
               id="bind-out-path"
               type="text"
@@ -534,26 +623,53 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
             )}
           </div>
 
-          <div className="field">
-            <label htmlFor="bind-stage-path">Private staging directory (only for cross-filesystem roots)</label>
-            <input
-              id="bind-stage-path"
-              type="text"
-              className="mono"
-              placeholder="/media/nzbduck-stage"
-              value={stagePath}
-              aria-invalid={Boolean(bindErrors['bind-stage-path']) || undefined}
-              aria-describedby={bindErrors['bind-stage-path'] ? 'bind-stage-err' : 'bind-stage-help'}
-              onChange={(e) => setStagePath(e.target.value)}
-            />
-            {bindErrors['bind-stage-path'] ? (
-              <p id="bind-stage-err" className="field-error">{bindErrors['bind-stage-path']}</p>
-            ) : (
-              <span id="bind-stage-help" className="field-help">
-                Atomic publish requires staging on the same filesystem as the completion directory.
-              </span>
-            )}
-          </div>
+          {bindMode === 'stage' && (
+            <div className="field">
+              <label htmlFor="bind-stage-path">Private staging directory on this drive (empty, mode 0700) *</label>
+              <input
+                id="bind-stage-path"
+                type="text"
+                required
+                className="mono"
+                placeholder="/srv/media/nzbduck-stage/audio"
+                value={stagePath}
+                aria-invalid={Boolean(bindErrors['bind-stage-path']) || undefined}
+                aria-describedby={bindErrors['bind-stage-path'] ? 'bind-stage-err' : 'bind-stage-help'}
+                onChange={(e) => setStagePath(e.target.value)}
+              />
+              {bindErrors['bind-stage-path'] ? (
+                <p id="bind-stage-err" className="field-error">{bindErrors['bind-stage-path']}</p>
+              ) : (
+                <span id="bind-stage-help" className="field-help">
+                  Must share a filesystem with the completion directory and sit outside any importer watch path.
+                </span>
+              )}
+            </div>
+          )}
+
+          {bindMode === 'work' && (
+            <div className="field">
+              <label htmlFor="bind-work-path">Private work directory on this drive (empty, mode 0700) *</label>
+              <input
+                id="bind-work-path"
+                type="text"
+                required
+                className="mono"
+                placeholder="/srv/games/nzbduck-work/software"
+                value={workPath}
+                aria-invalid={Boolean(bindErrors['bind-work-path']) || undefined}
+                aria-describedby={bindErrors['bind-work-path'] ? 'bind-work-err' : 'bind-work-help'}
+                onChange={(e) => setWorkPath(e.target.value)}
+              />
+              {bindErrors['bind-work-path'] ? (
+                <p id="bind-work-err" className="field-error">{bindErrors['bind-work-path']}</p>
+              ) : (
+                <span id="bind-work-help" className="field-help">
+                  Downloads, repairs, and unpacks stay on this drive and rename atomically into completion.
+                </span>
+              )}
+            </div>
+          )}
 
           <div className="btn-row" style={{ justifyContent: 'flex-end' }}>
             <button type="button" className="btn" disabled={busy} onClick={() => setBindCat(null)}>

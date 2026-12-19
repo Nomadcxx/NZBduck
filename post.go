@@ -75,6 +75,9 @@ func (p *processing) load() error {
 	if err != nil {
 		return err
 	}
+	if p.root == nil {
+		return errors.New("workspace root unavailable")
+	}
 	p.dir, err = locate(p.root, workspace, identity)
 	if err != nil || p.dir == nil {
 		return errors.New("workspace unavailable or replaced")
@@ -321,10 +324,10 @@ func (p *processing) classify(files []payload) ([]payload, error) {
 		parity := f.parity || strings.HasSuffix(strings.ToLower(f.name), ".par2")
 		archive := archiveName.MatchString(f.name)
 		if unsafeMedia.MatchString(f.name) {
-			if *p.policy.VideoOnly {
+			if p.policy.Content == "video" {
 				return nil, failure{"category rejects executable or disc image"}
 			}
-			if p.policy.Library != "" {
+			if p.policy.Content == "audio" {
 				continue
 			}
 		}
@@ -488,6 +491,13 @@ func ready(db *sql.DB, root, state *os.File, cfg config, after, active int64, ma
  AND NOT EXISTS(SELECT 1 FROM publications p WHERE p.attempt=jobs.attempt) ORDER BY id LIMIT 1`, after, active, manual).Scan(&j.id, &j.attempt, &j.cat, &reason)
 	j.resuming = strings.Contains(reason, errSpace.Error())
 	j.dest = cfg.roots[j.cat]
+	if j.dest != nil && j.dest.work != nil {
+		if wRoot, werr := j.dest.work.open(); werr == nil {
+			j.root = wRoot
+		} else {
+			j.root = nil
+		}
+	}
 	return j, err
 }
 

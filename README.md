@@ -142,15 +142,13 @@ In your client, select **SABnzbd** and point it at NZBduck. Both `/api` and `/sa
 
 Integration tests cover [Sonarr, Radarr and Prowlarr in Docker](arr_e2e_test.go) and [Plex2Jellyfin watch-folder imports](testdata/p2j_test.go).
 
-### Audiobook libraries
+### Categories, per-drive work roots and library handoff
 
-Set **Library folder** on a category such as `audio` to hand finished books to Audiobookshelf, or add `library = "/path/to/AUDIOBOOKS"` under `[category.audio]` in `config.toml`. NZBduck publishes each job to the category's completion root. When the job contains audio, NZBduck moves the whole folder into the library under the job name, minus any `{{password}}` suffix. Audiobookshelf reads the title from that folder name.
+Create any category name you want (`tv`, `movies`, `audio`, `books`, `games`, `software`, `anime`, etc.). Every category uses the same three choices:
 
-- Keep the completion root, its staging folder and the library on one filesystem. Keep the completion root outside the library, and add the library to the systemd drop-in's `ReadWritePaths`.
-- NZBduck drops executables and disc images from these jobs. Covers, NFO and text files stay with the book.
-- The moved folder takes the library's group and its read access for other users, so an `audiobookshelf` service outside your media group can read it.
-- A name clash or a job without audio stays in the completion root marked for review. NZBduck never deletes or overwrites anything in the library.
-
+1. **Storage mode** — bind on the same drive as the main download folder (instant rename), on another drive with a private staging sibling (fast NVMe download then copy), or on another drive with a per-category **work directory** (`--work WORK_DIR` or `work_path` in the UI/API) so large releases (such as 50–150 GB games or 4K remuxes) download, repair, unpack and publish directly on that drive without touching the main download root.
+2. **Content filter** (`content = "any" | "video" | "audio"`) — `any` keeps all files including `.iso`/`.exe`/`.bin` (default for custom categories), `video` requires video and rejects executables/disc images (default for `tv`/`movies`), and `audio` requires audio for library handoff and drops executables/disc images while keeping covers and NFOs.
+3. **Finished-file handoff** — leave **Library folder** blank for watch-folder importers (Plex2Jellyfin, Sonarr, Radarr, Wizarrd), or set `library = "/path/to/LIBRARY"` on the same filesystem to atomically move verified release folders (`RENAME_NOREPLACE`, under the cleaned job name minus `{{password}}`) into populated folders such as Audiobookshelf or Games. Moved folders inherit the library's group and other-read permissions; name clashes stay in the completion root for review, and NZBduck never deletes or overwrites existing library files.
 ## Operations
 
 The default state directory is `/var/lib/nzbduck` (mode `0700`, owner `nzbduck:nzbduck`). Run CLI commands as the service account.

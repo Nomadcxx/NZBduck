@@ -76,7 +76,7 @@ func (d *daemon) close() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, dest := range d.boundRoots {
-		for _, r := range []*boundRoot{dest.out, dest.stage} {
+		for _, r := range []*boundRoot{dest.out, dest.stage, dest.work} {
 			if r == nil {
 				continue
 			}
@@ -140,12 +140,12 @@ func (d *daemon) refreshDestinationsLocked(lock bool) error {
 	}
 	type row struct {
 		cat, path, identity, token, device string
-		stage                              bool
+		kind                               int
 	}
 	var all []row
 	for rows.Next() {
 		var r row
-		if err = rows.Scan(&r.cat, &r.stage, &r.path, &r.identity, &r.token, &r.device); err != nil {
+		if err = rows.Scan(&r.cat, &r.kind, &r.path, &r.identity, &r.token, &r.device); err != nil {
 			rows.Close()
 			return err
 		}
@@ -159,7 +159,7 @@ func (d *daemon) refreshDestinationsLocked(lock bool) error {
 	// with struct field writes while preserving existing open boundRoot FDs.
 	updated := make(map[string]*destination, len(d.boundRoots)+len(all))
 	for cat, existing := range d.boundRoots {
-		updated[cat] = &destination{out: existing.out, stage: existing.stage}
+		updated[cat] = &destination{out: existing.out, stage: existing.stage, work: existing.work}
 	}
 	for _, r := range all {
 		dest := updated[r.cat]
@@ -168,25 +168,31 @@ func (d *daemon) refreshDestinationsLocked(lock bool) error {
 			updated[r.cat] = dest
 		}
 		var cur *boundRoot
-		if r.stage {
-			cur = dest.stage
-		} else {
+		switch r.kind {
+		case rootOutput:
 			cur = dest.out
+		case rootStage:
+			cur = dest.stage
+		case rootWork:
+			cur = dest.work
 		}
 		if cur != nil && cur.path == r.path && cur.identity == r.identity {
 			continue
 		}
 		br := &boundRoot{
 			path: r.path, identity: r.identity, token: r.token, device: r.device,
-			shared: !r.stage, lock: lock,
+			shared: r.kind == rootOutput, lock: lock,
 		}
 		if _, err = br.open(); errors.Is(err, unix.EWOULDBLOCK) {
 			return err
 		}
-		if r.stage {
-			dest.stage = br
-		} else {
+		switch r.kind {
+		case rootOutput:
 			dest.out = br
+		case rootStage:
+			dest.stage = br
+		case rootWork:
+			dest.work = br
 		}
 	}
 	d.boundRoots = updated
@@ -260,6 +266,16 @@ func (d *daemon) bindDownloadRoot(path string) error {
 }
 
 func (d *daemon) bindCategoryRoot(cat string, paths []string) error {
+	if len(paths) == 1 {
+		return d.bindCategoryRootWithWork(cat, paths[0], "", "")
+	}
+	if len(paths) == 2 {
+		return d.bindCategoryRootWithWork(cat, paths[0], paths[1], "")
+	}
+	return errors.New("supply completion path and optional staging path")
+}
+
+func (d *daemon) bindCategoryRootWithWork(cat, outPath, stagePath, workPath string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.root == nil {
@@ -268,7 +284,7 @@ func (d *daemon) bindCategoryRoot(cat string, paths []string) error {
 	if err := checkRoot(d.db, d.root); err != nil {
 		return err
 	}
-	if err := bindCategory(d.db, d.statePath, d.root, cat, paths); err != nil {
+	if err := bindCategoryWithWork(d.db, d.statePath, d.root, cat, outPath, stagePath, workPath); err != nil {
 		return err
 	}
 	if err := d.refreshDestinationsLocked(true); err != nil {
@@ -329,7 +345,7 @@ func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, err
 			return rep, nil, false, false, err
 		}
 		rep.ToolErrors = toolProblems()
-		if err = rep.measure(d.db, root); err != nil {
+		if err = rep.measure(d.db, root, cfg); err != nil {
 			return rep, nil, false, false, err
 		}
 		if err = rep.outputs(d.db, root, d.stateDir, cfg); err != nil {
@@ -762,9 +778,9 @@ func (d *daemon) discardJob(id int64) error {
 		return nil
 	}
 	if !d.workerRunning.Load() {
-		root, _ := d.snapshot()
+		root, cfg := d.snapshot()
 		if root != nil {
-			return discard(d.db, root, idStr)
+			return discard(d.db, root, cfg, idStr)
 		}
 	}
 	if err := requestDiscard(d.db, idStr); err != nil {
@@ -865,11 +881,10 @@ func runDaemon(ctx context.Context, db *sql.DB, stateDir *os.File, statePath str
 
 	if root != nil {
 		_, snapCfg := d.snapshot()
-		if err = reconcile(db, root, 0); err != nil {
+		if err = reconcile(db, root, snapCfg, 0); err != nil {
 			d.logs.warnf("startup reconcile: %v", err)
 		}
-		if err = applyRequests(db, root, 0, 0); err != nil {
-			d.logs.warnf("startup applyRequests: %v", err)
+		if err = applyRequests(db, root, snapCfg, 0, 0); err != nil {
 		}
 		if err = reconcileOutputs(db, root, snapCfg, 0); err != nil {
 			d.logs.warnf("startup reconcileOutputs: %v", err)

@@ -18,7 +18,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const usage = "usage: nzbduck -state DIR [-listen ADDR] (init DOWNLOAD_DIR | bind CATEGORY OUTPUT [STAGE] | add FILE.nzb [CATEGORY] | process | claim ID | password ID | queue | history | disk | fetch [ID] | worker | serve [ADDR] | import-sab FILE.ini [--import-keys] | import-nzbget FILE.conf | " +
+const usage = "usage: nzbduck -state DIR [-listen ADDR] (init DOWNLOAD_DIR | bind CATEGORY OUTPUT [STAGE | --work WORK] | add FILE.nzb [CATEGORY] | process | claim ID | password ID | queue | history | disk | fetch [ID] | worker | serve [ADDR] | import-sab FILE.ini [--import-keys] | import-nzbget FILE.conf | " +
 	"discard ID | retry ID | force ID | forget ID | pause ID | resume ID | priority ID -1|0|1)"
 
 func main() {
@@ -42,7 +42,7 @@ func run(state string, args []string, out io.Writer) error {
 	}
 	switch args[0] {
 	case "bind":
-		if len(args) != 3 && len(args) != 4 {
+		if len(args) != 3 && len(args) != 4 && !(len(args) == 5 && args[3] == "--work") {
 			return errors.New(usage)
 		}
 		for _, arg := range args[1:] {
@@ -210,6 +210,9 @@ func run(state string, args []string, out io.Writer) error {
 	}
 	defer root.Close()
 	if args[0] == "bind" {
+		if len(args) == 5 && args[3] == "--work" {
+			return bindCategoryWithWork(db, path, root, args[1], args[2], "", args[4])
+		}
 		return bindCategory(db, path, root, args[1], args[2:])
 	}
 	cfg, err := loadConfig(dir)
@@ -221,7 +224,7 @@ func run(state string, args []string, out io.Writer) error {
 		return err
 	}
 	if args[0] == "discard" {
-		return discard(db, root, args[1])
+		return discard(db, root, cfg, args[1])
 	}
 	if args[0] == "disk" {
 		disk, err := diskStatus(db, root, dir, cfg.Floor, 0)
@@ -229,7 +232,7 @@ func run(state string, args []string, out io.Writer) error {
 			return err
 		}
 		disk.ToolErrors = toolProblems()
-		if err = disk.measure(db, root); err != nil {
+		if err = disk.measure(db, root, cfg); err != nil {
 			return err
 		}
 		if err = disk.outputs(db, root, dir, cfg); err != nil {
@@ -237,11 +240,10 @@ func run(state string, args []string, out io.Writer) error {
 		}
 		return json.NewEncoder(out).Encode(disk)
 	}
-	if err = reconcile(db, root, 0); err != nil {
+	if err = reconcile(db, root, cfg, 0); err != nil {
 		return err
 	}
-	if err = applyRequests(db, root, 0, 0); err != nil {
-		return err
+	if err = applyRequests(db, root, cfg, 0, 0); err != nil {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
 	defer stop()

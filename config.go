@@ -56,28 +56,28 @@ type authConfig struct {
 }
 
 type config struct {
-	Listen             string            `toml:"listen,omitempty"`
-	APIKey             string            `toml:"api_key,omitempty"`
-	NZBKey             string            `toml:"nzb_key,omitempty"`
-	Categories         map[string]policy `toml:"category,omitempty"`
-	roots              map[string]*destination
-	Floor              int64 `toml:"floor_bytes"`
-	Precheck           bool  `toml:"precheck"`
+	Listen     string            `toml:"listen,omitempty"`
+	APIKey     string            `toml:"api_key,omitempty"`
+	NZBKey     string            `toml:"nzb_key,omitempty"`
+	Categories map[string]policy `toml:"category,omitempty"`
+	roots      map[string]*destination
+	Floor      int64 `toml:"floor_bytes"`
+	Precheck   bool  `toml:"precheck"`
 	// RateLimit caps download speed in bytes per second. Zero means none.
-	RateLimit          int64          `toml:"rate_limit_bytes"`
+	RateLimit int64 `toml:"rate_limit_bytes"`
 	// RAMCacheBytes caps tmpfs staging for archived downloads. Nil auto-sizes; 0 disables.
-	RAMCacheBytes      *int64         `toml:"ram_cache_bytes,omitempty"`
-	FailureCap         *int           `toml:"failure_cap,omitempty"`
-	FailureWindowHours *int           `toml:"failure_window_hours,omitempty"`
-	NZBRetentionDays   *int           `toml:"nzb_retention_days,omitempty"`
-	WatchDir           string         `toml:"watch_dir,omitempty"`
-	WatchCategory      string         `toml:"watch_category,omitempty"`
-	AllowPrivateURLs   []string       `toml:"allow_private_urls,omitempty"`
+	RAMCacheBytes      *int64   `toml:"ram_cache_bytes,omitempty"`
+	FailureCap         *int     `toml:"failure_cap,omitempty"`
+	FailureWindowHours *int     `toml:"failure_window_hours,omitempty"`
+	NZBRetentionDays   *int     `toml:"nzb_retention_days,omitempty"`
+	WatchDir           string   `toml:"watch_dir,omitempty"`
+	WatchCategory      string   `toml:"watch_category,omitempty"`
+	AllowPrivateURLs   []string `toml:"allow_private_urls,omitempty"`
 	// NotifyURL receives each lasting warning as a plain-text POST. It may
 	// carry a token, so the API never returns it.
-	NotifyURL          string         `toml:"notify_url,omitempty"`
-	Auth               authConfig     `toml:"auth,omitempty"`
-	Servers            []serverConfig `toml:"server,omitempty"`
+	NotifyURL string         `toml:"notify_url,omitempty"`
+	Auth      authConfig     `toml:"auth,omitempty"`
+	Servers   []serverConfig `toml:"server,omitempty"`
 }
 
 func (cfg config) failureCap() int {
@@ -158,6 +158,9 @@ func validateConfig(cfg config) error {
 		}
 		if p.Library != "" && (!filepath.IsAbs(p.Library) || filepath.Clean(p.Library) != p.Library || strings.ContainsAny(p.Library, "\r\n\x00")) {
 			return errors.New("category library must be a clean absolute path")
+		}
+		if p.Content != "" && p.Content != "any" && p.Content != "video" && p.Content != "audio" {
+			return errors.New("category content must be any, video, or audio")
 		}
 	}
 	return nil

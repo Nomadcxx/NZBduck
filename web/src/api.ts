@@ -191,6 +191,7 @@ export interface CategoryPolicy {
   password_hold_hours: number;
   priority: number;
   library: string;
+  content?: 'any' | 'video' | 'audio';
 }
 
 export interface CategoryView {
@@ -198,6 +199,7 @@ export interface CategoryView {
   bound: boolean;
   path?: string;
   stage_path?: string;
+  work_path?: string;
   online: boolean;
   error?: string;
   policy: CategoryPolicy;

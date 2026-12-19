@@ -288,7 +288,12 @@ func openRoot(db *sql.DB, state string, lock bool) (*os.File, error) {
 func checkRoot(db queryer, root *os.File) error {
 	var identity, token string
 	if err := db.QueryRow("SELECT identity,token FROM download_root WHERE path=?", root.Name()).Scan(&identity, &token); err != nil {
-		return fmt.Errorf("check download root binding: %w", err)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("check download root binding: %w", err)
+		}
+		if err = db.QueryRow("SELECT identity,token FROM roots WHERE staging=2 AND ready=1 AND path=?", root.Name()).Scan(&identity, &token); err != nil {
+			return fmt.Errorf("check work root binding: %w", err)
+		}
 	}
 	dir, err := openPrivate(root.Name())
 	if err != nil {
@@ -329,6 +334,8 @@ type filesystem struct {
 type diskReport struct {
 	Devices        map[string]*filesystem `json:"filesystems,omitempty"`
 	seen           map[string]bool
+	workAllocated  map[string]int64
+	workUnknown    map[string][]string
 	ToolErrors     []string `json:"tool_errors,omitempty"`
 	Path           string   `json:"path"`
 	Available      int64    `json:"available"`
@@ -404,7 +411,16 @@ func diskStatus(db queryer, root, state *os.File, floor, exclude int64) (diskRep
 	if err != nil {
 		return d, err
 	}
-	err = db.QueryRow("SELECT coalesce(sum(reserved),0) FROM attempts WHERE id!=?", exclude).Scan(&d.Reserved)
+	dev, err := device(root)
+	if err != nil {
+		return d, err
+	}
+	stateDev, err := device(state)
+	if err != nil {
+		return d, err
+	}
+	d.Shared = stateDev == dev
+	d.Reserved, err = deviceCommitments(db, dev, exclude)
 	return d, err
 }
 
@@ -432,29 +448,23 @@ func checkIntake(tx *sql.Tx, state *os.File, size int64) error {
 		return err
 	}
 	d.Available = d.StateAvailable
+	dev, err := device(state)
+	if err != nil {
+		return err
+	}
+	if d.Reserved, err = deviceCommitments(tx, dev, 0); err != nil {
+		return err
+	}
 	if d.Shared {
 		cfg, err := loadConfig(state)
 		if err != nil {
 			return err
 		}
 		d.Floor = cfg.Floor
-		if err = tx.QueryRow("SELECT coalesce(sum(reserved),0) FROM attempts").Scan(&d.Reserved); err != nil {
-			return err
-		}
 	} else {
 		d.Floor = d.StateHeadroom
-	}
-	dev, err := device(state)
-	if err != nil {
-		return err
-	}
-	other, err := commitments(tx, dev, 0)
-	if err != nil {
-		return err
-	}
-	if !d.Shared {
 		var destination bool
-		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM roots WHERE device=? AND staging=1)", dev).Scan(&destination); err != nil {
+		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM roots WHERE device=? AND staging IN (1,2) AND ready=1)", dev).Scan(&destination); err != nil {
 			return err
 		}
 		if destination {
@@ -465,14 +475,13 @@ func checkIntake(tx *sql.Tx, state *os.File, size int64) error {
 			d.Floor = capped(d.Floor, cfg.Floor)
 		}
 	}
-	d.Reserved = capped(d.Reserved, other)
 	return d.check(2*size + size/32 + 128<<10)
 }
 
 // measure checks the current inodes, not sizes cached at download time. It
 // opens only recorded names and never follows unknown entries.
-func (d *diskReport) measure(db *sql.DB, root *os.File) error {
-	rows, err := db.Query(`SELECT a.id, a.job, j.state, a.started_at, a.reserved, j.reason, a.workspace, a.directory, a.ram_directory,
+func (d *diskReport) measure(db *sql.DB, root *os.File, cfg config) error {
+	rows, err := db.Query(`SELECT a.id, a.job, j.category, j.state, a.started_at, a.reserved, j.reason, a.workspace, a.directory, a.ram_directory,
 		` + cleanupPending + `, a.cleanup_error
 	FROM attempts a JOIN jobs j ON j.id=a.job
 	WHERE a.cleaned_at IS NULL AND (a.directory!='' OR a.reserved>0 OR a.cleanup_reason IS NOT NULL) ORDER BY a.id`)
@@ -480,15 +489,15 @@ func (d *diskReport) measure(db *sql.DB, root *os.File) error {
 		return err
 	}
 	type workspace struct {
-		item                          diskItem
-		name, directory, ramDirectory string
+		item                               diskItem
+		cat, name, directory, ramDirectory string
 	}
 	var spaces []workspace
 	for rows.Next() {
 		var w workspace
 		var pending bool
 		var problem string
-		err = rows.Scan(&w.item.Attempt, &w.item.Job, &w.item.State, &w.item.StartedAt, &w.item.Reserved, &w.item.Reason,
+		err = rows.Scan(&w.item.Attempt, &w.item.Job, &w.cat, &w.item.State, &w.item.StartedAt, &w.item.Reserved, &w.item.Reason,
 			&w.name, &w.directory, &w.ramDirectory, &pending, &problem)
 		if err != nil {
 			rows.Close()
@@ -504,16 +513,56 @@ func (d *diskReport) measure(db *sql.DB, root *os.File) error {
 	if err = rows.Err(); err != nil {
 		return err
 	}
+	rootDev, err := device(root)
+	if err != nil {
+		return err
+	}
 	d.seen = map[string]bool{}
+	d.workAllocated = map[string]int64{}
+	d.workUnknown = map[string][]string{}
 	known := map[string]bool{marker: true}
+	knownByCat := map[string]map[string]bool{}
+	workRoots := map[string]*os.File{}
+	for cat, dest := range cfg.roots {
+		if dest != nil && dest.work != nil {
+			knownByCat[cat] = map[string]bool{marker: true}
+			if wr, err := dest.work.open(); err == nil {
+				workRoots[cat] = wr
+			}
+		}
+	}
 	for _, w := range spaces {
+		dest := cfg.roots[w.cat]
+		hasCatWork := dest != nil && dest.work != nil
 		if w.directory != "" {
-			if err = d.measureWorkspace(db, root, &w.item, w.name, w.directory, w.ramDirectory, known); err != nil {
-				return err
+			if hasCatWork {
+				wr := workRoots[w.cat]
+				if wr == nil {
+					var n int
+					_ = db.QueryRow("SELECT count(*) FROM files WHERE attempt=? AND disposed_at IS NULL", w.item.Attempt).Scan(&n)
+					d.Unresolved += n
+				} else {
+					u := d.workUnknown[w.cat]
+					if err = d.measureWorkspace(db, wr, &w.item, w.name, w.directory, w.ramDirectory, knownByCat[w.cat], wr.Name(), &u); err != nil {
+						return err
+					}
+					d.workUnknown[w.cat] = u
+				}
+			} else {
+				if err = d.measureWorkspace(db, root, &w.item, w.name, w.directory, w.ramDirectory, known, "", &d.Unknown); err != nil {
+					return err
+				}
 			}
 		}
 		w.item.Age = max(0, time.Now().Unix()-w.item.StartedAt)
-		d.Allocated += w.item.Allocated
+		if hasCatWork {
+			d.workAllocated[dest.work.device] += w.item.Allocated
+			if dest.work.device == rootDev {
+				d.Allocated += w.item.Allocated
+			}
+		} else {
+			d.Allocated += w.item.Allocated
+		}
 		d.Items = append(d.Items, w.item)
 	}
 	names, err := readNames(root)
@@ -526,12 +575,23 @@ func (d *diskReport) measure(db *sql.DB, root *os.File) error {
 		}
 	}
 	slices.Sort(d.Unknown)
+	for cat, wr := range workRoots {
+		names, err := readNames(wr)
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			if !knownByCat[cat][name] {
+				d.workUnknown[cat] = append(d.workUnknown[cat], filepath.Join(wr.Name(), name))
+			}
+		}
+	}
 	return nil
 }
 
 // measureWorkspace marks the workspace and its matching files as known and
 // reports anything else inside it as unknown.
-func (d *diskReport) measureWorkspace(db *sql.DB, root *os.File, item *diskItem, name, directory, ramDirectory string, known map[string]bool) error {
+func (d *diskReport) measureWorkspace(db *sql.DB, root *os.File, item *diskItem, name, directory, ramDirectory string, known map[string]bool, prefix string, unknown *[]string) error {
 	type owned struct {
 		idx      int
 		identity string
@@ -628,7 +688,11 @@ func (d *diskReport) measureWorkspace(db *sql.DB, root *os.File, item *diskItem,
 	}
 	for _, entry := range entries {
 		if !inside[entry] {
-			d.Unknown = append(d.Unknown, path.Join(found, entry))
+			if prefix != "" {
+				*unknown = append(*unknown, filepath.Join(prefix, found, entry))
+			} else {
+				*unknown = append(*unknown, path.Join(found, entry))
+			}
 		}
 	}
 	return nil

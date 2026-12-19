@@ -32,6 +32,9 @@ type policy struct {
 	// Library is a populated folder, such as an Audiobookshelf library, that
 	// receives each verified job folder by rename. NZBduck never cleans it.
 	Library string `toml:"library,omitempty" json:"library"`
+	// Content sets the payload filter: "any", "video", or "audio". When empty,
+	// it derives from VideoOnly (or "audio" when Library is set on legacy configs).
+	Content string `toml:"content,omitempty" json:"content,omitempty"`
 }
 
 var categoryName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
@@ -39,9 +42,26 @@ var categoryName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 func (cfg config) rules(cat string) policy {
 	p := cfg.Categories[cat]
 	media := cat == "tv" || cat == "movies"
-	if p.VideoOnly == nil {
-		p.VideoOnly = new(media)
+	if p.Content == "" {
+		switch {
+		case p.VideoOnly != nil:
+			if *p.VideoOnly {
+				p.Content = "video"
+			} else if p.Library != "" {
+				p.Content = "audio"
+			} else {
+				p.Content = "any"
+			}
+		case media:
+			p.Content = "video"
+		case p.Library != "":
+			p.Content = "audio"
+		default:
+			p.Content = "any"
+		}
 	}
+	v := p.Content == "video"
+	p.VideoOnly = &v
 	if p.DetectMoves == nil {
 		p.DetectMoves = new(media)
 	}
@@ -71,8 +91,21 @@ type boundRoot struct {
 	dir                           *os.File
 }
 
+const (
+	rootOutput = 0
+	rootStage  = 1
+	rootWork   = 2
+)
+
 type destination struct {
-	out, stage *boundRoot
+	out, stage, work *boundRoot
+}
+
+func (cfg config) workRoot(cat string, fallback *os.File) (*os.File, error) {
+	if d := cfg.roots[cat]; d != nil && d.work != nil {
+		return d.work.open()
+	}
+	return fallback, nil
 }
 
 func (r *boundRoot) open() (*os.File, error) {
@@ -107,8 +140,8 @@ func (cfg *config) openDestinations(db *sql.DB, lock bool) error {
 	for rows.Next() {
 		r := &boundRoot{lock: lock}
 		var cat string
-		var stage bool
-		if err = rows.Scan(&cat, &stage, &r.path, &r.identity, &r.token, &r.device); err != nil {
+		var kind int
+		if err = rows.Scan(&cat, &kind, &r.path, &r.identity, &r.token, &r.device); err != nil {
 			return err
 		}
 		d := cfg.roots[cat]
@@ -116,11 +149,14 @@ func (cfg *config) openDestinations(db *sql.DB, lock bool) error {
 			d = &destination{}
 			cfg.roots[cat] = d
 		}
-		r.shared = !stage
-		if stage {
-			d.stage = r
-		} else {
+		r.shared = kind == rootOutput
+		switch kind {
+		case rootOutput:
 			d.out = r
+		case rootStage:
+			d.stage = r
+		case rootWork:
+			d.work = r
 		}
 		// Missing mounts block only the categories using them. Retry on access.
 		if _, err = r.open(); errors.Is(err, unix.EWOULDBLOCK) {
@@ -131,7 +167,7 @@ func (cfg *config) openDestinations(db *sql.DB, lock bool) error {
 }
 func (cfg *config) closeRoots() {
 	for _, d := range cfg.roots {
-		for _, r := range []*boundRoot{d.out, d.stage} {
+		for _, r := range []*boundRoot{d.out, d.stage, d.work} {
 			if r == nil {
 				continue
 			}
@@ -159,8 +195,35 @@ func overlaps(a, b string) bool {
 // Bind all roots together. Only an explicit repeat of the same setup may
 // finish writing markers after a crash between the commit and the links.
 func bindCategory(db *sql.DB, state string, work *os.File, cat string, paths []string) error {
+	if len(paths) == 1 {
+		return bindCategoryWithWork(db, state, work, cat, paths[0], "", "")
+	}
+	if len(paths) == 2 {
+		return bindCategoryWithWork(db, state, work, cat, paths[0], paths[1], "")
+	}
+	return errors.New("supply completion path and optional staging path")
+}
+
+func bindCategoryWithWork(db *sql.DB, state string, work *os.File, cat, outPath, stagePath, workPath string) error {
 	if !categoryName.MatchString(cat) {
 		return errors.New("invalid category")
+	}
+	if strings.TrimSpace(outPath) == "" {
+		return errors.New("completion directory required")
+	}
+	if strings.TrimSpace(stagePath) != "" && strings.TrimSpace(workPath) != "" {
+		return errors.New("supply either a staging directory or a work directory, not both")
+	}
+	type bindEntry struct {
+		kind int
+		path string
+	}
+	entries := []bindEntry{{kind: rootOutput, path: outPath}}
+	if strings.TrimSpace(stagePath) != "" {
+		entries = append(entries, bindEntry{kind: rootStage, path: stagePath})
+	}
+	if strings.TrimSpace(workPath) != "" {
+		entries = append(entries, bindEntry{kind: rootWork, path: workPath})
 	}
 	dev, err := device(work)
 	if err != nil {
@@ -192,13 +255,13 @@ func bindCategory(db *sql.DB, state string, work *os.File, cat string, paths []s
 	if err = tx.QueryRow("SELECT count(*) FROM roots WHERE category=?", cat).Scan(&existing); err != nil {
 		return err
 	}
-	if existing != 0 && existing != len(paths) {
+	if existing != 0 && existing != len(entries) {
 		return errors.New("category already bound")
 	}
 	var pending []boundRoot
 	var target string
-	for i, path := range paths {
-		path, err = filepath.Abs(path)
+	for _, entry := range entries {
+		path, err := filepath.Abs(entry.path)
 		if err != nil {
 			return err
 		}
@@ -208,7 +271,7 @@ func bindCategory(db *sql.DB, state string, work *os.File, cat string, paths []s
 			}
 		}
 		used = append(used, path)
-		f, err := openDirectory(path, i == 0)
+		f, err := openDirectory(path, entry.kind == rootOutput)
 		if err != nil {
 			return err
 		}
@@ -221,18 +284,25 @@ func bindCategory(db *sql.DB, state string, work *os.File, cat string, paths []s
 			return err
 		}
 		disk, _, _ := strings.Cut(identity, ":")
-		if i == 0 {
+		switch entry.kind {
+		case rootOutput:
 			target = disk
-			if (dev == target) != (len(paths) == 1) {
+			if strings.TrimSpace(workPath) == "" && (dev == target) != (strings.TrimSpace(stagePath) == "") {
 				return errors.New("supply a private staging directory only for cross-device publication")
 			}
-		} else if disk != target {
-			return errors.New("staging and completion must share a filesystem")
+		case rootStage:
+			if disk != target {
+				return errors.New("staging and completion must share a filesystem")
+			}
+		case rootWork:
+			if disk != target {
+				return errors.New("work and completion must share a filesystem")
+			}
 		}
 		var token string
 		if existing > 0 {
 			var ready bool
-			if err = tx.QueryRow("SELECT token,ready FROM roots WHERE category=? AND staging=? AND path=? AND identity=?", cat, i, path, identity).Scan(&token, &ready); err != nil {
+			if err = tx.QueryRow("SELECT token,ready FROM roots WHERE category=? AND staging=? AND path=? AND identity=?", cat, entry.kind, path, identity).Scan(&token, &ready); err != nil {
 				return errors.New("category already bound elsewhere")
 			}
 			if checkBinding(f, identity, token) == nil {
@@ -243,7 +313,7 @@ func bindCategory(db *sql.DB, state string, work *os.File, cat string, paths []s
 			}
 		} else {
 			token = rand.Text()
-			if _, err = tx.Exec("INSERT INTO roots(category,staging,path,identity,token,device) VALUES(?,?,?,?,?,?)", cat, i, path, identity, token, disk); err != nil {
+			if _, err = tx.Exec("INSERT INTO roots(category,staging,path,identity,token,device) VALUES(?,?,?,?,?,?)", cat, entry.kind, path, identity, token, disk); err != nil {
 				return err
 			}
 		}
@@ -287,6 +357,26 @@ func commitments(db queryer, dev string, exclude int64) (int64, error) {
 	return n, err
 }
 
+func workCommitments(db queryer, dev string, exclude int64) (int64, error) {
+	var n int64
+	err := db.QueryRow(`SELECT coalesce(sum(a.reserved),0) FROM attempts a JOIN jobs j ON a.job=j.id
+ LEFT JOIN roots r ON r.category=j.category AND r.staging=2 AND r.ready=1
+ WHERE a.id!=? AND coalesce(r.device, (SELECT substr(identity, 1, instr(identity, ':')-1) FROM download_root WHERE id=1), ?)=?`, exclude, dev, dev).Scan(&n)
+	return n, err
+}
+
+func deviceCommitments(db queryer, dev string, exclude int64) (int64, error) {
+	workRes, err := workCommitments(db, dev, exclude)
+	if err != nil {
+		return 0, err
+	}
+	destRes, err := commitments(db, dev, exclude)
+	if err != nil {
+		return 0, err
+	}
+	return capped(workRes, destRes), nil
+}
+
 func (j download) destinationSpace(tx *sql.Tx, need int64) error {
 	if j.dest == nil {
 		return nil
@@ -311,7 +401,7 @@ func (j download) destinationSpace(tx *sql.Tx, need int64) error {
 	if d.Available, d.Block, err = capacity(out); err != nil {
 		return err
 	}
-	if d.Reserved, err = commitments(tx, j.dest.out.device, j.attempt); err != nil {
+	if d.Reserved, err = deviceCommitments(tx, j.dest.out.device, j.attempt); err != nil {
 		return err
 	}
 	if j.resuming {

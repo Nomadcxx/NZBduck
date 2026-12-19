@@ -186,6 +186,20 @@ func next(db *sql.DB, root, stateDir *os.File, cfg config, id int64) (download, 
 			return j, nil, err
 		}
 		j.dest = cfg.roots[j.cat]
+		if j.dest != nil && j.dest.work != nil {
+			wRoot, werr := j.dest.work.open()
+			if werr != nil {
+				if id != 0 {
+					return j, nil, werr
+				}
+				until := time.Now().Unix() + max(1, int64(spaceRetry/time.Second))
+				if _, err = db.Exec("UPDATE jobs SET state='held',reason=?,hold_until=? WHERE id=? AND state=?", werr.Error(), until, j.id, state); err != nil {
+					return j, nil, err
+				}
+				continue
+			}
+			j.root = wRoot
+		}
 		j.resuming = reason == errSpace.Error()
 		if !forced && (state == "waiting" || state == "held") {
 			until, reason, err := capHoldWith(db, name, cfg.failureCap(), cfg.failureWindowSeconds())
