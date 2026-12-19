@@ -125,12 +125,15 @@ func deferParity(n *nzb, parts []*part, keepParity, hasDest bool) []bool {
 	if !hasDest || keepParity {
 		return nil
 	}
-	hasIndex := false
-	for _, f := range n.Files {
-		name := subjectName(f.Subject)
-		if strings.HasSuffix(strings.ToLower(name), ".par2") && !volumeName.MatchString(name) {
-			hasIndex = true
-			break
+	seqIdx, seqVol := seqVolumeGroups(n)
+	hasIndex := len(seqIdx) > 0
+	if !hasIndex {
+		for i, f := range n.Files {
+			name := subjectName(f.Subject)
+			if strings.HasSuffix(strings.ToLower(name), ".par2") && !volumeName.MatchString(name) && !seqVol[i] {
+				hasIndex = true
+				break
+			}
 		}
 	}
 	if !hasIndex {
@@ -142,7 +145,7 @@ func deferParity(n *nzb, parts []*part, keepParity, hasDest bool) []bool {
 		if parts[i].complete || parts[i].file != nil {
 			continue
 		}
-		if volumeName.MatchString(subjectName(f.Subject)) {
+		if volumeName.MatchString(subjectName(f.Subject)) || seqVol[i] {
 			deferred[i] = true
 			count++
 		}
@@ -167,6 +170,7 @@ func (j download) parityUnneeded(ctx context.Context, dir *os.File, parts []*par
 		}
 	}()
 	var indexes []*part
+	indexIdx := map[int]bool{}
 	for _, p := range parts {
 		if p.file != nil && !p.complete {
 			return false, nil
@@ -176,6 +180,20 @@ func (j download) parityUnneeded(ctx context.Context, dir *os.File, parts []*par
 		}
 		if strings.HasSuffix(strings.ToLower(p.name), ".par2") && !volumeName.MatchString(p.name) {
 			indexes = append(indexes, p)
+			indexIdx[p.idx] = true
+			continue
+		}
+		if obfuscatedYEnc.MatchString(p.name) && p.size >= 64 && p.size <= maxArticle {
+			f, err := openChild(dir, partName(p.idx), unix.O_RDONLY, 0)
+			if err != nil {
+				return false, err
+			}
+			isPar2 := hasPAR2Magic(f, p.size)
+			f.Close()
+			if isPar2 {
+				indexes = append(indexes, p)
+				indexIdx[p.idx] = true
+			}
 		}
 	}
 	if len(indexes) == 0 {
@@ -232,7 +250,7 @@ func (j download) parityUnneeded(ctx context.Context, dir *os.File, parts []*par
 		}
 	}()
 	for _, p := range parts {
-		if !p.complete || strings.HasSuffix(strings.ToLower(p.name), ".par2") || !sizes[p.size] {
+		if !p.complete || indexIdx[p.idx] || strings.HasSuffix(strings.ToLower(p.name), ".par2") || !sizes[p.size] {
 			continue
 		}
 		if !validName(p.name) {
@@ -286,23 +304,27 @@ func (j download) parityUnneeded(ctx context.Context, dir *os.File, parts []*par
 func (p *processing) verify() error {
 	var indexes []payload
 	for _, f := range p.inputs {
-		if strings.HasSuffix(strings.ToLower(f.name), ".par2") && !volumeName.MatchString(f.name) {
+		if strings.HasSuffix(strings.ToLower(f.name), ".par2") && !isPAR2VolumeName(f.name) && !f.partial && f.size <= maxArticle {
 			indexes = append(indexes, f)
 		}
 	}
 	if len(indexes) == 0 {
-		// Posters may obfuscate each volume independently. Use the packet
-		// set ID to select one index, then require full parsing and par2.
+		// Posters may obfuscate each volume independently, or the primary
+		// index may be damaged while an intact volume carries the metadata.
+		// Use the packet set ID to select one index, then run par2.
 		var set [16]byte
 		var index payload
 		for _, f := range p.inputs {
-			vol := volumeName.MatchString(f.name)
+			vol := isPAR2VolumeName(f.name) || strings.HasSuffix(strings.ToLower(f.name), ".par2")
 			id, par2 := isPAR2Content(f)
 			if !vol && !par2 {
 				continue
 			}
 			if !par2 {
-				return errors.New("missing PAR2 index, verification unresolved")
+				if f.partial {
+					continue
+				}
+				return failure{"missing PAR2 index, verification unresolved"}
 			}
 			if index.file != nil && id != set {
 				return errors.New("multiple PAR2 sets without indexes, verification unresolved")
@@ -315,7 +337,7 @@ func (p *processing) verify() error {
 			return nil
 		}
 		if index.partial {
-			return errors.New("missing PAR2 index, verification unresolved")
+			return failure{"PAR2 repair impossible: missing intact PAR2 index"}
 		}
 		return p.verifySet(index)
 	}
@@ -376,11 +398,18 @@ func (p *processing) verifySet(index payload) error {
 	if err != nil {
 		return err
 	}
+	keptParity := map[string]bool{}
+	mountedParity := map[string]bool{}
 	indexName := index.name
 	for i, f := range p.inputs {
 		if f.parity {
-			keep = append(keep, f)
-			if !strings.HasSuffix(strings.ToLower(f.name), ".par2") {
+			kept := f
+			if !strings.HasSuffix(strings.ToLower(kept.name), ".par2") || keptParity[kept.name] {
+				kept.name = fmt.Sprintf("par2-%08d.par2", i)
+			}
+			keptParity[kept.name] = true
+			keep = append(keep, kept)
+			if !strings.HasSuffix(strings.ToLower(f.name), ".par2") || mountedParity[f.name] {
 				mountName := fmt.Sprintf("inputs/par2-%08d.par2", i)
 				if f.identity == index.identity && f.name == index.name {
 					indexName = mountName
@@ -391,6 +420,7 @@ func (p *processing) verifySet(index payload) error {
 				}
 				f.name = mountName
 			}
+			mountedParity[f.name] = true
 			mounted = append(mounted, f)
 			continue
 		}

@@ -318,3 +318,84 @@ func TestMixedReplay(t *testing.T) {
 		t.Logf("%s: %d failures cleaned, %d downloads retained, %d allocated, %d reserved", point, cleaned, len(good), bytes, d.Reserved)
 	}
 }
+
+// postAs serves data with an NZB subject filename distinct from its yEnc
+// header filename, modeling indexers that rewrite subjects or posters that
+// obfuscate yEnc names.
+func (m *mockNNTP) postAs(idPrefix, subjectFile, yencFile string, data []byte, sizes ...int) string {
+	var segments strings.Builder
+	begin := 0
+	for k, size := range sizes {
+		chunk := data[begin : begin+size]
+		id := fmt.Sprintf("%s.%d@test", idPrefix, k+1)
+		header := fmt.Sprintf("line=128 size=%d name=%s", len(data), yencFile)
+		if len(sizes) > 1 {
+			header = fmt.Sprintf("part=%d total=%d %s\r\n=ypart begin=%d end=%d", k+1, len(sizes), header, begin+1, begin+size)
+		}
+		m.posts.Store("<"+id+">", mockPost{header: header, data: chunk, after: len(sizes) - k - 1})
+		fmt.Fprintf(&segments, `<segment number="%d" bytes="%d">%s</segment>`, k+1, size, id)
+		begin += size
+	}
+	return fmt.Sprintf(`<file subject="[1/1] - &quot;%s&quot; yEnc (1/%d)"><segments>%s</segments></file>`, subjectFile, len(sizes), segments.String())
+}
+
+func TestSeqVolumeHealth(t *testing.T) {
+	// Indexers frequently rewrite all PAR2 subjects to sequential .vol-NN.par2
+	// names (with the index in any position, e.g., vol-01 or vol-03).
+	for _, tc := range []struct {
+		name     string
+		idxPos   int
+		lost     []int
+		loseVol  bool
+		wantFail bool
+		wantMsg  string
+	}{
+		{"unrecoverable vol-01 index", 1, []int{1, 2, 3}, false, true, "PAR2 repair impossible: 5 damaged slices, at most 3 recovery slices"},
+		{"unrecoverable vol-02 index", 2, []int{1, 2, 3}, false, true, "PAR2 repair impossible: 5 damaged slices, at most 3 recovery slices"},
+		{"missing only in vol-02 recovery", 1, nil, true, false, "PAR2 may repair 0 damaged slices with up to 3 recovery slices"},
+		{"repairable payload with vol-NN", 2, []int{1, 2}, true, false, "PAR2 may repair 3 damaged slices with up to 3 recovery slices"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.call("discard", "1")
+			m := e.nntp
+			media := []byte("0123456789ab" + "cdefghijklmn" + "opqrstuvwxyz" + "ABCDEFGHIJ")
+			index := par2Index(8, "media.bin", uint64(len(media)))
+			vol := make([]byte, 3*(8+68))
+			idxSubj, volSubj := "media.vol-01.par2", "media.vol-02.par2"
+			if tc.idxPos == 2 {
+				idxSubj, volSubj = "media.vol-02.par2", "media.vol-01.par2"
+			}
+			nzb := `<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">` +
+				m.postAs("idx", idxSubj, "media.par2", index, len(index)) +
+				m.post("media.bin", media, 12, 12, 12, 10) +
+				m.postAs("vol", volSubj, "media.vol0+3.par2", vol, len(vol)/2, len(vol)-len(vol)/2) +
+				`</nzb>`
+			for _, k := range tc.lost {
+				m.lose("media.bin", k)
+			}
+			if tc.loseVol {
+				m.lose("vol", 1)
+			}
+			path := filepath.Join(e.base, "Seq.2026.1080p-GRP.nzb")
+			e.must(os.WriteFile(path, []byte(nzb), 0600))
+			if out := e.call("add", path); out != "2\n" {
+				t.Fatalf("add %q", out)
+			}
+			err := e.try("fetch")
+			if err == nil || !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("fetch: %v, want %q", err, tc.wantMsg)
+			}
+			if tc.wantFail {
+				h := e.list("history")
+				if len(h) != 1 || h[0].State != "failed" || !strings.Contains(h[0].Reason, tc.wantMsg) {
+					t.Fatalf("history %+v", h)
+				}
+			} else {
+				if j := e.job(2); j.State != "held" || !strings.Contains(j.Reason, tc.wantMsg) {
+					t.Fatalf("job %+v", j)
+				}
+			}
+		})
+	}
+}

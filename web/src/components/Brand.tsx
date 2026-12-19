@@ -61,3 +61,13 @@ export const BrandWordmark: React.FC<{ className?: string }> = ({ className = 'b
     <span className="brand-wordmark-duck">duck</span>
   </span>
 );
+
+export const SpectrumBar: React.FC<{ active?: boolean; className?: string }> = ({
+  active = false,
+  className = '',
+}) => (
+  <div
+    className={`spectrum-bar ${active ? 'active' : ''} ${className}`.trim()}
+    aria-hidden="true"
+  />
+);

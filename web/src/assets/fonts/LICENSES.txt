@@ -1,0 +1,9 @@
+Bundled Latin WOFF2 Font Subsets — SIL Open Font License 1.1
+
+1. Inter Variable (inter-var-latin.woff2)
+   Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+   Licensed under the SIL Open Font License, Version 1.1.
+
+2. JetBrains Mono (jetbrains-mono-{400,500,600}-latin.woff2)
+   Copyright 2020 JetBrains s.r.o. (https://www.jetbrains.com/lp/mono/)
+   Licensed under the SIL Open Font License, Version 1.1.

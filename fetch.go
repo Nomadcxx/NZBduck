@@ -579,7 +579,7 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 		default:
 			if len(missing) > 0 {
 				result := health(ctx, client, n, missing)
-				if _, ok := errors.AsType[repairCandidate](result); j.dest == nil || !ok {
+				if _, ok := errors.AsType[repairCandidate](result); j.dest == nil || (!ok && !errors.Is(result, errCoverage)) {
 					return result
 				}
 				j.missing = missing
@@ -709,7 +709,7 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 				continue
 			}
 			for _, s := range f.Segments {
-				if s.ID != lost.ID && parts[k].done[s.Number-1].size == 0 {
+				if !j.missing[s.ID] && s.ID != lost.ID && parts[k].done[s.Number-1].size == 0 {
 					pending = append(pending, s.ID)
 				}
 			}
@@ -723,7 +723,7 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 			missing[id] = true
 		}
 		result := health(ctx, client, n, missing)
-		if _, ok := errors.AsType[repairCandidate](result); ok && j.dest != nil {
+		if _, ok := errors.AsType[repairCandidate](result); (ok || errors.Is(result, errCoverage)) && j.dest != nil {
 			j.missing = missing
 			continue
 		}
@@ -788,7 +788,10 @@ func providerRefusal(err error) error {
 	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
 		return errors.New("NNTP TLS certificate rejected, check the server name or trust its CA with SSL_CERT_FILE")
 	}
-	if strings.Contains(err.Error(), "nntp auth: ") {
+	if errors.Is(err, nntppool.ErrMaxConnections) {
+		return errors.New("NNTP connection limit reached, reduce server connections or wait for stale connections to close")
+	}
+	if strings.Contains(err.Error(), "nntp auth: unexpected response to ") || strings.Contains(err.Error(), "nntp auth: password required") {
 		return errors.New("NNTP authentication rejected, check username and password")
 	}
 	return nil

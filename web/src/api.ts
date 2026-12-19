@@ -131,6 +131,7 @@ export interface DiskItem {
 export interface OutputReport {
   category: string;
   path: string;
+  work_path?: string;
   device: string;
   available: number;
   floor: number;

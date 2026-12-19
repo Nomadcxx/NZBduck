@@ -814,3 +814,243 @@ func TestRARVolumeListing(t *testing.T) {
 		}
 	}
 }
+
+func TestSeqVolumeAndObfuscatedRepair(t *testing.T) {
+	t.Run("lazy_seq_vol_obfuscated_index_skips_damaged_volume", func(t *testing.T) {
+		e := newEnv(t)
+		out := e.bind("movies")
+		e.configure("precheck=false")
+		dir := t.TempDir()
+		name := "Film.2026.mkv"
+		data := []byte("0123456789abcdefghijklmnopqrstuv")
+		e.must(os.WriteFile(filepath.Join(dir, name), data, 0600))
+		e.tool(dir, "par2", "c", "-q", "-t1", "-s4", "-c4", "-n2", "set.par2", name)
+
+		// Indexer rewrites all PAR2 subjects to .vol-01..03.par2 with the 1-seg
+		// index in the middle (vol-02), and yEnc names are fully obfuscated.
+		paths, err := filepath.Glob(filepath.Join(dir, "*.par2"))
+		e.must(err)
+		var indexData []byte
+		var vols [][]byte
+		for _, p := range paths {
+			b := []byte(e.read(p))
+			if volumeName.MatchString(p) {
+				vols = append(vols, b)
+			} else {
+				indexData = b
+			}
+		}
+		if len(vols) < 2 || len(indexData) == 0 {
+			t.Fatalf("unexpected par2 layout: index=%d vols=%d", len(indexData), len(vols))
+		}
+		// Ensure recovery volumes are strictly larger than the index in the NZB.
+		files := []string{
+			e.nntp.postAs("v1", "Film.2026.vol-01.par2", "obfpar2volume0001", vols[0], len(vols[0])/2, len(vols[0])-len(vols[0])/2),
+			e.nntp.postAs("idx", "Film.2026.vol-02.par2", "obfpar2index00001", indexData, len(indexData)),
+			e.nntp.postAs("v2", "Film.2026.vol-03.par2", "obfpar2volume0002", vols[1], len(vols[1])/2, len(vols[1])-len(vols[1])/2),
+			e.nntp.postAs("pay", name, "obfpayload0000001", data, 8, 8, 8, 8),
+		}
+		// Even with a missing segment in a recovery volume, intact payload skips it.
+		e.nntp.lose("v1", 1)
+		id := e.post("movies", files...)
+		e.call("fetch", id)
+		if e.read(filepath.Join(out, "example", name)) != string(data) {
+			t.Fatal("published content mismatch")
+		}
+		if got := e.nntp.fetched("<v1.1@test>") + e.nntp.fetched("<v2.1@test>"); got != 0 {
+			t.Fatalf("fetched %d deferred .vol-NN.par2 recovery segments, want 0", got)
+		}
+	})
+
+	t.Run("renamed_payload_and_damaged_seq_vol_repairs_instead_of_holding", func(t *testing.T) {
+		for _, pre := range []string{"false", "true"} {
+			t.Run("precheck_"+pre, func(t *testing.T) {
+				e := newEnv(t)
+				out := e.bind("movies")
+				e.configure("precheck=" + pre)
+				dir := t.TempDir()
+				name := "Movie.2026.mkv"
+				data := []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef")
+				e.must(os.WriteFile(filepath.Join(dir, name), data, 0600))
+				e.tool(dir, "par2", "c", "-q", "-t1", "-s4", "-c6", "-n2", "set.par2", name)
+
+				paths, err := filepath.Glob(filepath.Join(dir, "*.par2"))
+				e.must(err)
+				var indexData []byte
+				var vols [][]byte
+				for _, p := range paths {
+					b := []byte(e.read(p))
+					if volumeName.MatchString(p) {
+						vols = append(vols, b)
+					} else {
+						indexData = b
+					}
+				}
+				// Subject filename differs from PAR2 FileDesc ("Movie.2026.mkv") and
+				// yEnc name is obfuscated; both payload and one volume lose a segment.
+				files := []string{
+					e.nntp.postAs("idx", "Movie.2026.vol-01.par2", "obfindexname00001", indexData, len(indexData)),
+					e.nntp.postAs("pay", "Renamed.Subject.mkv", "obfpayloadname001", data, 8, 8, 8, 8),
+					e.nntp.postAs("v1", "Movie.2026.vol-02.par2", "obfvolumename0001", vols[0], len(vols[0])/2, len(vols[0])-len(vols[0])/2),
+					e.nntp.postAs("v2", "Movie.2026.vol-03.par2", "obfvolumename0002", vols[1], len(vols[1])/2, len(vols[1])-len(vols[1])/2),
+				}
+				e.nntp.lose("pay", 2)
+				e.nntp.lose("v1", 1)
+				id := e.post("movies", files...)
+				e.call("fetch", id)
+				if e.read(filepath.Join(out, "example", name)) != string(data) {
+					t.Fatal("repaired content mismatch")
+				}
+			})
+		}
+	})
+
+	t.Run("unrepairable_obfuscated_fails_permanently_instead_of_holding", func(t *testing.T) {
+		e := newEnv(t)
+		e.bind("movies")
+		e.configure("precheck=false")
+		dir := t.TempDir()
+		name := "Dead.2026.mkv"
+		data := []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef")
+		e.must(os.WriteFile(filepath.Join(dir, name), data, 0600))
+		e.tool(dir, "par2", "c", "-q", "-t1", "-s4", "-c1", "-n1", "set.par2", name)
+
+		paths, err := filepath.Glob(filepath.Join(dir, "*.par2"))
+		e.must(err)
+		files := []string{
+			e.nntp.postAs("pay", "Renamed.Dead.mkv", "obfdeadpayload001", data, 8, 8, 8, 8),
+		}
+		for i, p := range paths {
+			b := []byte(e.read(p))
+			files = append(files, e.nntp.postAs(fmt.Sprintf("p%d", i), fmt.Sprintf("Dead.2026.vol-%02d.par2", i+1), fmt.Sprintf("obfdeadpar00000%d", i), b, len(b)))
+		}
+		// Lose 3 of 4 payload segments with only 1 recovery block.
+		e.nntp.lose("pay", 1)
+		e.nntp.lose("pay", 2)
+		e.nntp.lose("pay", 3)
+		id := e.post("movies", files...)
+		if err := e.try("fetch", id); err == nil {
+			t.Fatal("expected unrepairable obfuscated release to fail")
+		}
+		h := e.list("history")
+		if len(h) != 1 || h[0].State != "failed" || !strings.Contains(h[0].Reason, "PAR2 repair impossible") {
+			t.Fatalf("expected permanent failure in history, got queue=%+v history=%+v", e.list("queue"), h)
+		}
+		if d := e.disk(); d.Allocated != 0 || d.Reserved != 0 {
+			t.Fatalf("disk not cleaned: %+v", d)
+		}
+	})
+
+	t.Run("identical_obfuscated_yenc_names_across_parity_and_archive", func(t *testing.T) {
+		for _, keepParity := range []bool{false, true} {
+			t.Run(fmt.Sprintf("keep_parity_%v", keepParity), func(t *testing.T) {
+				e := newEnv(t)
+				out := e.bind("movies")
+				if keepParity {
+					e.configure("[category.movies]", "keep_parity=true")
+				}
+				dir := t.TempDir()
+				videoData := []byte("real-video-payload-bytes")
+				archiveData := zipFile(t, "ObfFilm.2026.mkv", videoData)
+				e.must(os.WriteFile(filepath.Join(dir, "release.zip"), archiveData, 0600))
+				e.tool(dir, "par2", "c", "-q", "-t1", "-s16", "-c4", "-n2", "set.par2", "release.zip")
+
+				const sharedYEnc = "a1b2c3d4e5f6789"
+				files := []string{
+					e.nntp.postAs("arc", "ObfFilm.part01.zip", sharedYEnc, archiveData, len(archiveData)),
+					e.nntp.postAs("sfv", "ObfFilm.sfv", sharedYEnc, []byte("release.zip 12345678\n"), 21),
+				}
+				paths, err := filepath.Glob(filepath.Join(dir, "*.par2"))
+				e.must(err)
+				for i, p := range paths {
+					b := []byte(e.read(p))
+					files = append(files, e.nntp.postAs(fmt.Sprintf("par%d", i), fmt.Sprintf("ObfFilm.vol-%02d.par2", i+1), sharedYEnc, b, len(b)))
+				}
+				id := e.post("movies", files...)
+				e.call("fetch", id)
+				if e.read(filepath.Join(out, "example", "ObfFilm.2026.mkv")) != string(videoData) {
+					t.Fatal("extracted content mismatch")
+				}
+			})
+		}
+	})
+
+	t.Run("partial_nfo_ignored_and_unprotected_partial_video_fails", func(t *testing.T) {
+		e := newEnv(t)
+		out := e.bind("movies")
+		e.configure("precheck=false")
+		files := []string{
+			e.nntp.post("Good.2026.mkv", []byte("intact-movie-data"), 17),
+			e.nntp.post("Good.2026.nfo", []byte("header-notes"), 6, 6),
+		}
+		e.nntp.lose("Good.2026.nfo", 2)
+		id := e.post("movies", files...)
+		e.call("fetch", id)
+		if e.read(filepath.Join(out, "example", "Good.2026.mkv")) != "intact-movie-data" {
+			t.Fatal("intact movie should publish even when optional .nfo is partial")
+		}
+
+		// Without PAR2, a partial video must fail permanently rather than hold.
+		badID := e.post("movies", e.nntp.post("Broken.2026.mkv", []byte("partial-video-data"), 9, 9))
+		e.nntp.lose("Broken.2026.mkv", 2)
+		if err := e.try("fetch", badID); err == nil {
+			t.Fatal("expected partial unprotected video to fail")
+		}
+		var failed bool
+		for _, h := range e.list("history") {
+			if fmt.Sprint(h.ID) == badID && h.State == "failed" {
+				failed = true
+			}
+		}
+		if !failed {
+			t.Fatalf("expected job %s permanently failed, queue=%+v history=%+v", badID, e.list("queue"), e.list("history"))
+		}
+	})
+}
+
+func TestStat223Body430Repair(t *testing.T) {
+	// Providers that answer 223 to STAT while returning 430 to BODY must not
+	// trigger repeated pipeline restarts on every subsequent missing article.
+	e := newEnv(t)
+	out := e.bind("movies")
+	e.configure("precheck=false")
+	e.nntp.statLies.Store(true)
+	dir := t.TempDir()
+	name := "StatLie.2026.mkv"
+	data := []byte("0123456789abcdefghijklmnopqrstuv")
+	e.must(os.WriteFile(filepath.Join(dir, name), data, 0600))
+	e.tool(dir, "par2", "c", "-q", "-t1", "-s4", "-c6", "-n2", "set.par2", name)
+
+	paths, err := filepath.Glob(filepath.Join(dir, "*.par2"))
+	e.must(err)
+	var indexData []byte
+	var vols [][]byte
+	for _, p := range paths {
+		b := []byte(e.read(p))
+		if volumeName.MatchString(p) {
+			vols = append(vols, b)
+		} else {
+			indexData = b
+		}
+	}
+	files := []string{
+		e.nntp.postAs("idx", "StatLie.2026.vol-01.par2", "statlieidx0000001", indexData, len(indexData)),
+		e.nntp.postAs("pay", "StatLie.2026.mkv", "statliepay0000001", data, 8, 8, 8, 8),
+		e.nntp.postAs("v1", "StatLie.2026.vol-02.par2", "statlievol0000001", vols[0], len(vols[0])/3, len(vols[0])/3, len(vols[0])-2*(len(vols[0])/3)),
+		e.nntp.postAs("v2", "StatLie.2026.vol-03.par2", "statlievol0000002", vols[1], len(vols[1])/2, len(vols[1])-len(vols[1])/2),
+	}
+	// Lose 1 payload segment and 2 segments inside vol-02 (all lied about by STAT).
+	e.nntp.lose("pay", 2)
+	e.nntp.lose("v1", 1)
+	e.nntp.lose("v1", 2)
+	id := e.post("movies", files...)
+	e.call("fetch", id)
+	if e.read(filepath.Join(out, "example", name)) != string(data) {
+		t.Fatal("repaired content mismatch")
+	}
+	// With inline missing handling after the first health check, v2 segments
+	// must be fetched at most once (not re-downloaded per missing article).
+	if n := e.nntp.fetched("<v2.1@test>"); n != 1 {
+		t.Fatalf("v2.1 fetched %d times, want 1", n)
+	}
+}

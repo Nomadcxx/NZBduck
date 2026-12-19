@@ -1,39 +1,150 @@
-import React from 'react';
-import { DiskResponse, formatBytes, formatDuration } from '../api';
-import { IconAlert, IconCheck } from '../icons';
+import React, { useMemo, useState } from 'react';
+import {
+  CategoryView,
+  DiskReport,
+  DiskResponse,
+  FilesystemInfo,
+  formatBytes,
+  formatDuration,
+} from '../api';
+import { IconAlert, IconCheck, IconCopy, IconExternal } from '../icons';
 
 interface Props {
   disk: DiskResponse | null;
+  categories: CategoryView[];
+  onNotify: (msg: string, isError?: boolean) => void;
 }
 
-export const DiskView: React.FC<Props> = ({ disk }) => {
+function deriveMountLabel(paths: string[]): string {
+  const clean = paths.filter(Boolean);
+  if (clean.length === 0) return 'Filesystem';
+
+  for (const p of clean) {
+    const parts = p.split('/').filter(Boolean);
+    if (parts[0] === 'mnt' && parts[1]) return parts[1];
+    if (parts[0] === 'Volumes' && parts[1]) return parts[1];
+    if (parts[0] === 'media' && parts[2]) return parts[2];
+    if (parts[0] === 'media' && parts[1]) return parts[1];
+    if (parts[0] === 'run' && parts[1] === 'media' && parts[3]) return parts[3];
+  }
+
+  const split = clean.map((p) => p.split('/').filter(Boolean));
+  const common: string[] = [];
+  for (let i = 0; i < Math.min(2, split[0].length); i++) {
+    const seg = split[0][i];
+    if (split.every((s) => s[i] === seg)) common.push(seg);
+    else break;
+  }
+  if (common.length > 0) return `/${common.join('/')}`;
+  const first = split[0];
+  return first.length >= 2 ? `/${first[0]}/${first[1]}` : `/${first[0] || ''}`;
+}
+
+interface DescribedFS {
+  dev: string;
+  fs: FilesystemInfo;
+  title: string;
+  roles: string;
+}
+
+function describeFilesystems(rep: DiskReport): DescribedFS[] {
+  const entries = Object.entries(rep.filesystems || {});
+  if (entries.length === 0) return [];
+
+  const outputsByDev = new Map<string, typeof rep.outputs>();
+  for (const out of rep.outputs || []) {
+    const list = outputsByDev.get(out.device) || [];
+    list.push(out);
+    outputsByDev.set(out.device, list);
+  }
+
+  let workDev = '';
+  for (const [dev, fs] of entries) {
+    if (fs.floor === rep.floor && fs.available === rep.available && fs.reserved === rep.reserved) {
+      workDev = dev;
+      break;
+    }
+  }
+  if (!workDev) {
+    const firstWithFloor = entries.find(([, fs]) => fs.floor > 0);
+    workDev = firstWithFloor ? firstWithFloor[0] : entries[0][0];
+  }
+
+  return entries.map(([dev, fs]) => {
+    const outs = outputsByDev.get(dev) || [];
+    const paths: string[] = [];
+    const roleParts: string[] = [];
+
+    if (dev === workDev && rep.path) {
+      paths.push(rep.path);
+      roleParts.push('work');
+    }
+    for (const o of outs) {
+      paths.push(o.path);
+      if (o.work_path) {
+        paths.push(o.work_path);
+        roleParts.push(`${o.category} (work + complete)`);
+      } else {
+        roleParts.push(o.category);
+      }
+    }
+
+    const isStateOnly = roleParts.length === 0 && Boolean(fs.state_headroom);
+    if (isStateOnly) {
+      roleParts.push('state database');
+    } else if (fs.state_headroom && !rep.state_on_download_device) {
+      roleParts.push('state');
+    }
+
+    const title = isStateOnly ? 'State Volume' : deriveMountLabel(paths);
+    const roles = roleParts.length > 0 ? roleParts.join(', ') : 'managed volume';
+    return { dev, fs, title, roles };
+  });
+}
+
+export const DiskView: React.FC<Props> = ({ disk, categories, onNotify }) => {
+  const [copiedPath, setCopiedPath] = useState<string>('');
+
+  const catMap = useMemo(() => {
+    const map = new Map<string, CategoryView>();
+    for (const c of categories) map.set(c.name, c);
+    return map;
+  }, [categories]);
+
+  const copyPath = async (p: string) => {
+    try {
+      await navigator.clipboard?.writeText(p);
+      setCopiedPath(p);
+      window.setTimeout(() => setCopiedPath((cur) => (cur === p ? '' : cur)), 2000);
+      onNotify('Copied path to clipboard');
+    } catch {
+      onNotify('Could not access clipboard', true);
+    }
+  };
+
   if (!disk) {
     return <div className="card empty-state" role="status">Loading disk report...</div>;
   }
+
   const rep = disk.report;
   const warnings = disk.warnings || [];
-  const devices = Object.entries(rep.filesystems || {});
+  const described = describeFilesystems(rep);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       <div className="page-header">
         <div>
           <h1 className="page-title">Disk Report</h1>
           <p className="page-desc">
-            Every retained byte under NZBduck roots, its owner, age, reason, and filesystem budget.
+            Space leases, safety floors, and tracked roots grouped by physical volume.
           </p>
         </div>
         <a className="btn btn-sm" href="/metrics" target="_blank" rel="noreferrer">
-          Prometheus /metrics
+          <IconExternal size={14} /> Prometheus /metrics
         </a>
       </div>
 
-      {warnings.length === 0 ? (
-        <div className="alert alert-ok" role="status">
-          <IconCheck />
-          <span>No active disk, tool, cleanup, or queue warnings.</span>
-        </div>
-      ) : (
+      {warnings.length > 0 ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {warnings.map((w, i) => (
             <div key={i} className={`alert ${w.level === 'ERROR' ? 'alert-error' : 'alert-warn'}`} role="alert">
@@ -44,198 +155,258 @@ export const DiskView: React.FC<Props> = ({ disk }) => {
             </div>
           ))}
         </div>
+      ) : (
+        <div className="alert alert-ok" role="status">
+          <IconCheck />
+          <span>All bound volumes, tools, cleanups, and roots are healthy.</span>
+        </div>
       )}
 
-      <div className="grid-3">
-        <div className="stat-card">
-          <div className="stat-label">Download Root Available</div>
+      {/* M3 Physical Volume Cards — Concept 1 3-column layout */}
+      {described.length > 0 && (
+        <div className="grid-3">
+          {described.map(({ dev, fs, title, roles }) => {
+            const total = Math.max(1, fs.available + fs.allocated);
+            const floorTotal = fs.floor + (fs.state_headroom || 0);
+            const allocPct = Math.min(100, (fs.allocated / total) * 100);
+            const resPct = Math.min(100 - allocPct, (fs.reserved / total) * 100);
+            const floorPct = Math.min(100 - allocPct - resPct, (floorTotal / total) * 100);
+            const freePct = Math.max(0, 100 - allocPct - resPct - floorPct);
+            const admittable = Math.max(0, fs.available - fs.reserved - floorTotal);
+            const ariaSummary = `${title} (${roles}): Allocated ${formatBytes(fs.allocated)} (${allocPct.toFixed(1)}%), Reserved ${formatBytes(fs.reserved)} (${resPct.toFixed(1)}%), Floor ${formatBytes(floorTotal)} (${floorPct.toFixed(1)}%), Admittable ${formatBytes(admittable)} (${freePct.toFixed(1)}%).`;
+
+            return (
+              <section key={dev} className="fs-tile">
+                <div className="fs-tile-head">
+                  <div style={{ minWidth: 0 }}>
+                    <div className="fs-title">{title}</div>
+                    <div className="fs-roles">{roles}</div>
+                  </div>
+                  <div style={{ textAlign: 'right', flexShrink: 0 }} className="mono tabular">
+                    <div style={{ fontSize: 20, fontWeight: 700, color: 'var(--status-completed)', lineHeight: 1.1 }}>
+                      {formatBytes(admittable)}
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                      of {formatBytes(fs.available)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="disk-bar" role="img" aria-label={ariaSummary}>
+                  {allocPct > 0 && (
+                    <div
+                      className="disk-seg-alloc"
+                      style={{ width: `${allocPct}%` }}
+                      title={`Allocated: ${formatBytes(fs.allocated)} (${allocPct.toFixed(1)}%)`}
+                    />
+                  )}
+                  {resPct > 0 && (
+                    <div
+                      className="disk-seg-res"
+                      style={{ width: `${resPct}%` }}
+                      title={`Reserved: ${formatBytes(fs.reserved)} (${resPct.toFixed(1)}%)`}
+                    />
+                  )}
+                  {floorPct > 0 && (
+                    <div
+                      className="disk-seg-floor"
+                      style={{ width: `${floorPct}%` }}
+                      title={`Floor${fs.state_headroom ? ' + State' : ''}: ${formatBytes(floorTotal)} (${floorPct.toFixed(1)}%)`}
+                    />
+                  )}
+                  {freePct > 0 && (
+                    <div
+                      className="disk-seg-free"
+                      style={{ width: `${freePct}%` }}
+                      title={`Admittable: ${formatBytes(admittable)} (${freePct.toFixed(1)}%)`}
+                    />
+                  )}
+                </div>
+
+                <div className="disk-legend mono tabular">
+                  <span className="disk-legend-item">
+                    <span className="disk-swatch disk-seg-alloc" aria-hidden="true" />
+                    <span>Alloc {formatBytes(fs.allocated)}</span>
+                  </span>
+                  <span className="disk-legend-item">
+                    <span className="disk-swatch disk-seg-res" aria-hidden="true" />
+                    <span>Resv {formatBytes(fs.reserved)}</span>
+                  </span>
+                  <span className="disk-legend-item">
+                    <span className="disk-swatch disk-seg-floor" aria-hidden="true" />
+                    <span>Floor {formatBytes(floorTotal)}</span>
+                  </span>
+                  <span className="disk-legend-item">
+                    <span className="disk-swatch disk-seg-free" aria-hidden="true" />
+                    <span>dev {dev}</span>
+                  </span>
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Summary Metrics Strip */}
+      <div className="grid-4">
+        <div className="stat-card-surface">
+          <div className="stat-label">Download Root Free</div>
           <div className="stat-value tabular">{formatBytes(rep.available)}</div>
           <div className="field-help tabular">Safety floor {formatBytes(rep.floor)}</div>
         </div>
-        <div className="stat-card">
-          <div className="stat-label">Active Allocated / Reserved</div>
+        <div className="stat-card-surface">
+          <div className="stat-label">Allocated / Reserved</div>
           <div className="stat-value tabular">{formatBytes(rep.allocated)}</div>
           <div className="field-help tabular">Future reserved {formatBytes(rep.reserved)}</div>
         </div>
-        <div className="stat-card">
-          <div className="stat-label">State Disk Available</div>
+        <div className="stat-card-surface">
+          <div className="stat-label">State Disk</div>
           <div className="stat-value tabular">{formatBytes(rep.state_available)}</div>
           <div className="field-help tabular">
             SQLite headroom {formatBytes(rep.state_headroom)}
-            {rep.state_on_download_device ? ' (shared device)' : ' (separate device)'}
+            {rep.state_on_download_device ? ' · shared' : ' · separate'}
           </div>
         </div>
-        <div className="stat-card">
-          <div className="stat-label">Pending Cleanups / Unresolved</div>
+        <div className="stat-card-surface">
+          <div className="stat-label">Cleanups / Unresolved</div>
           <div className="stat-value tabular">
             {rep.pending_cleanup || 0} / {rep.unresolved || 0}
           </div>
-          <div className="field-help tabular">Unknown root entries: {(rep.unknown || []).length}</div>
+          <div className="field-help tabular">Unknown entries: {(rep.unknown || []).length}</div>
         </div>
       </div>
 
-      {devices.length > 0 && (
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">Managed Filesystems</h2>
-          </div>
-          <div className="grid-2">
-            {devices.map(([dev, fs]) => {
-              const total = Math.max(1, fs.available + fs.allocated);
-              const floorTotal = fs.floor + (fs.state_headroom || 0);
-              const allocPct = Math.min(100, (fs.allocated / total) * 100);
-              const resPct = Math.min(100 - allocPct, (fs.reserved / total) * 100);
-              const floorPct = Math.min(100 - allocPct - resPct, (floorTotal / total) * 100);
-              const freePct = Math.max(0, 100 - allocPct - resPct - floorPct);
-              const admittable = Math.max(0, fs.available - fs.reserved - floorTotal);
-              const ariaSummary = `Device ${dev}: Allocated ${formatBytes(fs.allocated)} (${allocPct.toFixed(1)}%), Reserved ${formatBytes(fs.reserved)} (${resPct.toFixed(1)}%), Safety floor ${formatBytes(floorTotal)} (${floorPct.toFixed(1)}%), Admittable free ${formatBytes(admittable)} (${freePct.toFixed(1)}%).`;
-              return (
-                <div key={dev} className="stat-card">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                    <strong>Device <span className="mono">{dev}</span></strong>
-                    <span className="tabular">{formatBytes(fs.available)} available</span>
-                  </div>
-                  <div className="disk-bar" role="img" aria-label={ariaSummary}>
-                    {allocPct > 0 && (
-                      <div
-                        className="disk-seg-alloc"
-                        style={{ width: `${allocPct}%` }}
-                        title={`Allocated: ${formatBytes(fs.allocated)} (${allocPct.toFixed(1)}%)`}
-                      />
-                    )}
-                    {resPct > 0 && (
-                      <div
-                        className="disk-seg-res"
-                        style={{ width: `${resPct}%` }}
-                        title={`Future reserved: ${formatBytes(fs.reserved)} (${resPct.toFixed(1)}%)`}
-                      />
-                    )}
-                    {floorPct > 0 && (
-                      <div
-                        className="disk-seg-floor"
-                        style={{ width: `${floorPct}%` }}
-                        title={`Safety floor${fs.state_headroom ? ' + state headroom' : ''}: ${formatBytes(floorTotal)} (${floorPct.toFixed(1)}%)`}
-                      />
-                    )}
-                    {freePct > 0 && (
-                      <div
-                        className="disk-seg-free"
-                        style={{ width: `${freePct}%` }}
-                        title={`Admittable headroom: ${formatBytes(admittable)} (${freePct.toFixed(1)}%)`}
-                      />
-                    )}
-                  </div>
-                  <div className="disk-legend tabular" aria-label={`Device ${dev} legend`}>
-                    <span className="disk-legend-item">
-                      <span className="disk-swatch disk-seg-alloc" aria-hidden="true" />
-                      <span>Allocated: {formatBytes(fs.allocated)} ({allocPct.toFixed(0)}%)</span>
-                    </span>
-                    <span className="disk-legend-item">
-                      <span className="disk-swatch disk-seg-res" aria-hidden="true" />
-                      <span>Reserved: {formatBytes(fs.reserved)} ({resPct.toFixed(0)}%)</span>
-                    </span>
-                    <span className="disk-legend-item">
-                      <span className="disk-swatch disk-seg-floor" aria-hidden="true" />
-                      <span>
-                        Floor{fs.state_headroom ? ' + State' : ''}: {formatBytes(floorTotal)} ({floorPct.toFixed(0)}%)
-                      </span>
-                    </span>
-                    <span className="disk-legend-item">
-                      <span className="disk-swatch disk-seg-free" aria-hidden="true" />
-                      <span>Admittable: {formatBytes(admittable)} ({freePct.toFixed(0)}%)</span>
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
+      {/* Unified M3 Workspaces List Surface */}
+      <section className="list-surface">
+        <div className="list-surface-head">
+          <div>
+            <h2 className="card-title" style={{ fontSize: 14.5 }}>Active Workspaces</h2>
+            <p className="card-subtitle mono">{rep.path || 'Unbound'}</p>
           </div>
         </div>
-      )}
 
-      <div className="card">
-        <div className="card-header">
-          <h2 className="card-title">
-            Download Root Workspaces ({rep.path ? <span className="mono">{rep.path}</span> : 'Unbound'})
-          </h2>
-        </div>
         {(rep.items || []).length === 0 ? (
-          <p className="field-help">No active workspaces, partial downloads, or pending disposals in the download root.</p>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">Job / Attempt</th>
-                  <th scope="col">State</th>
-                  <th scope="col">Allocated</th>
-                  <th scope="col">Reserved</th>
-                  <th scope="col">Age</th>
-                  <th scope="col">Reason / Cleanup</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(rep.items || []).map((it) => (
-                  <tr key={`${it.job}-${it.attempt}`}>
-                    <td className="tabular">#{it.job} / attempt {it.attempt}</td>
-                    <td><span className="badge badge-muted">{it.state}</span></td>
-                    <td className="tabular">{formatBytes(it.allocated)}</td>
-                    <td className="tabular">{formatBytes(it.reserved || 0)}</td>
-                    <td className="tabular">{formatDuration(it.age_seconds)}</td>
-                    <td>
-                      <div>{it.reason || 'active'}</div>
-                      {it.cleanup && (
-                        <div className="field-error" style={{ marginTop: 2 }}>
-                          Cleanup: {it.cleanup}
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="list-row">
+            <span className="field-help">No active workspaces, partial downloads, or pending disposals in the download root.</span>
           </div>
+        ) : (
+          (rep.items || []).map((it) => (
+            <div key={`${it.job}-${it.attempt}`} className="list-row">
+              <div className="queue-row-top">
+                <div>
+                  <div className="queue-row-title mono">#{it.job} · attempt {it.attempt}</div>
+                  <div className="queue-row-sub">
+                    {it.reason || 'active'} · age {formatDuration(it.age_seconds)}
+                  </div>
+                  {it.cleanup && (
+                    <div className="field-error" style={{ marginTop: 4 }}>Cleanup: {it.cleanup}</div>
+                  )}
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                  <span className={it.state === 'held' ? 'badge badge-amber' : 'badge badge-sky'}>
+                    {it.state}
+                  </span>
+                  <span className="mono tabular" style={{ fontSize: 13 }}>
+                    {formatBytes(it.allocated)} alloc · {formatBytes(it.reserved || 0)} resv
+                  </span>
+                </div>
+              </div>
+            </div>
+          ))
         )}
+
         {(rep.unknown || []).length > 0 && (
-          <div className="alert alert-warn" role="alert" style={{ marginTop: 12 }}>
-            <IconAlert />
-            <div>
-              <strong>Warning — Unknown paths in download root (left untouched):</strong>
-              <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
-                {(rep.unknown || []).map((p) => (
-                  <li key={p} className="mono">{p}</li>
-                ))}
-              </ul>
+          <div className="list-row">
+            <div className="alert alert-warn" role="alert">
+              <IconAlert />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <strong>Unknown paths in download root (left untouched)</strong>
+                <div className="unknown-path-list">
+                  {(rep.unknown || []).map((p) => {
+                    const fullPath = rep.path && !p.startsWith('/') ? `${rep.path}/${p}` : p;
+                    return (
+                      <div key={p} className="unknown-path-row">
+                        <span className="mono">{fullPath}</span>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          aria-label={`Copy path ${fullPath}`}
+                          onClick={() => copyPath(fullPath)}
+                        >
+                          {copiedPath === fullPath ? <><IconCheck size={12} /> Copied</> : <><IconCopy size={12} /> Copy</>}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           </div>
         )}
-      </div>
+      </section>
 
-      <div className="card">
-        <div className="card-header">
-          <h2 className="card-title">Category Completion Roots</h2>
+      {/* Unified M3 Category Roots List Surface */}
+      <section className="list-surface">
+        <div className="list-surface-head">
+          <div>
+            <h2 className="card-title" style={{ fontSize: 14.5 }}>Category Roots</h2>
+            <p className="card-subtitle">Bound output, staging, and per-category work paths.</p>
+          </div>
         </div>
+
         {(rep.outputs || []).length === 0 ? (
-          <p className="field-help">No category completion roots bound yet.</p>
+          <div className="list-row">
+            <span className="field-help">No category completion roots bound yet.</span>
+          </div>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            {(rep.outputs || []).map((out) => (
-              <div key={out.category} className="stat-card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                  <div>
-                    <strong>{out.category}</strong> · <span className="mono">{out.path}</span>
+          (rep.outputs || []).map((out) => {
+            const catInfo = catMap.get(out.category);
+            const stagePath = catInfo?.stage_path;
+            const workPath = out.work_path || catInfo?.work_path;
+
+            return (
+              <div key={out.category} className="list-row">
+                <div className="queue-row-top">
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 15 }}>{out.category}</strong>
+                      <span className="badge badge-muted mono">{deriveMountLabel([out.path])}</span>
+                      {workPath && <span className="badge badge-violet">Per-category Work</span>}
+                      {!workPath && stagePath && <span className="badge badge-sky">Cross-drive Stage</span>}
+                    </div>
+                    <div className="routing-paths">
+                      <div className="routing-path-row">
+                        <span className="routing-path-label">Output</span>
+                        <span>{out.path}</span>
+                      </div>
+                      {stagePath && (
+                        <div className="routing-path-row">
+                          <span className="routing-path-label">Staging</span>
+                          <span>{stagePath}</span>
+                        </div>
+                      )}
+                      {workPath && (
+                        <div className="routing-path-row">
+                          <span className="routing-path-label">Work</span>
+                          <span>{workPath}</span>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                  <div className="field-help tabular">
-                    Available {formatBytes(out.available)} · Allocated {formatBytes(out.allocated)} · Reserved {formatBytes(out.reserved)}
+                  <div className="field-help mono tabular">
+                    Avail {formatBytes(out.available)} · Alloc {formatBytes(out.allocated)} · Resv {formatBytes(out.reserved)}
                   </div>
                 </div>
+
                 {out.warning && (
-                  <div className="alert alert-error" role="alert" style={{ marginTop: 8 }}>
+                  <div className="alert alert-error" role="alert">
                     <IconAlert />
                     <span><strong>Error:</strong> {out.warning}</span>
                   </div>
                 )}
-                {(out.items || []).length > 0 ? (
-                  <div className="table-wrap" style={{ marginTop: 8 }}>
+
+                {(out.items || []).length > 0 && (
+                  <div className="table-wrap">
                     <table>
                       <thead>
                         <tr>
@@ -251,10 +422,10 @@ export const DiskView: React.FC<Props> = ({ disk }) => {
                           const isWarn = Boolean(it.reason?.startsWith('warning:'));
                           return (
                             <tr key={`${out.category}-${it.job}-${it.attempt}`}>
-                              <td className="tabular">#{it.job}</td>
+                              <td className="tabular mono">#{it.job}</td>
                               <td>
                                 <span className={isWarn ? 'badge badge-amber' : 'badge badge-green'}>
-                                  {isWarn ? <IconAlert size={13} /> : <IconCheck size={13} />}
+                                  {isWarn ? <IconAlert size={12} /> : <IconCheck size={12} />}
                                   {isWarn ? `${it.state} (warning)` : it.state}
                                 </span>
                               </td>
@@ -274,23 +445,36 @@ export const DiskView: React.FC<Props> = ({ disk }) => {
                       </tbody>
                     </table>
                   </div>
-                ) : (
-                  <div className="field-help" style={{ marginTop: 6 }}>No unclaimed completed items.</div>
                 )}
+
                 {(out.unknown || []).length > 0 && (
-                  <div className="alert alert-warn" role="alert" style={{ marginTop: 8 }}>
+                  <div className="alert alert-warn" role="alert">
                     <IconAlert />
-                    <div>
-                      <strong>Warning — Unknown paths (left untouched):</strong>{' '}
-                      <span className="mono">{(out.unknown || []).join(', ')}</span>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <strong>Unknown paths in {out.category} root (left untouched)</strong>
+                      <div className="unknown-path-list">
+                        {(out.unknown || []).map((p) => (
+                          <div key={p} className="unknown-path-row">
+                            <span className="mono">{p}</span>
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              aria-label={`Copy path ${p}`}
+                              onClick={() => copyPath(p)}
+                            >
+                              {copiedPath === p ? <><IconCheck size={12} /> Copied</> : <><IconCopy size={12} /> Copy</>}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   </div>
                 )}
               </div>
-            ))}
-          </div>
+            );
+          })
         )}
-      </div>
+      </section>
     </div>
   );
 };

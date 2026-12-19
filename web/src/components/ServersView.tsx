@@ -1,6 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { apiFetch, formatBytes, ServerView, StatsResponse } from '../api';
-import { IconAlert, IconCheck, IconLock, IconPlus, IconTrash } from '../icons';
+import {
+  IconAlert,
+  IconLock,
+  IconPlus,
+  IconServer,
+  IconShield,
+  IconSliders,
+  IconTrash,
+  IconZap,
+} from '../icons';
 import { ConfirmDialog, ErrorSummary, FormFieldError, Modal } from './Modal';
 
 interface Props {
@@ -92,40 +101,73 @@ export function TestAll({ servers, source, content }: {
         result = await apiFetch<Probe>(source ? `/api/v1/import/${source}/test` : '/api/v1/servers/test', {
           method: 'POST',
           signal: abort.signal,
-          body: JSON.stringify(source ? { content, server: index } : {
-            address: s.address, username: s.username, keep_password: s.has_password, plaintext: s.plaintext,
-          }),
+          body: JSON.stringify(
+            source
+              ? { content, server: index }
+              : {
+                  address: s.address,
+                  username: s.username,
+                  keep_password: s.has_password,
+                  plaintext: s.plaintext,
+                },
+          ),
         });
       } catch (err) {
         result = { ok: false, latency_ms: 0, error: err instanceof Error ? err.message : 'Test failed' };
       }
       if (abort.signal.aborted) return;
-      setResults(previous => [...previous, result]);
+      setResults((previous) => [...previous, result]);
     }
     setRunning(false);
   };
 
   return (
-    <div>
+    <div className="probe-panel">
       <div className="btn-row">
-        <button type="button" className="btn" onClick={running ? () => {
-          controller.current?.abort();
-          setRunning(false);
-        } : run}>
-          {running ? 'Stop tests' : 'Test all'}
+        <button
+          type="button"
+          className="btn"
+          onClick={
+            running
+              ? () => {
+                  controller.current?.abort();
+                  setRunning(false);
+                }
+              : run
+          }
+        >
+          <IconZap size={14} />
+          <span>{running ? 'Stop tests' : 'Test all'}</span>
         </button>
-        <span className="field-help">Checks each connection{servers.some(s => !s.enabled) ? ', including disabled servers' : ''}. No settings change.</span>
+        <span className="field-help">
+          Probes each provider connection{servers.some((s) => !s.enabled) ? ', including disabled servers' : ''}. No settings change.
+        </span>
       </div>
-      <div role="status">
-        {results.map((result, i) => servers[i] && (
-          <div key={i}>
-            <strong>{servers[i].name || servers[i].address}</strong>{' '}
-            <span className={result.ok ? 'badge badge-green' : 'badge badge-amber'} style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', borderRadius: 8 }}>
-              {result.ok ? 'Connected' : result.error || 'Failed'}
-            </span> {result.latency_ms} ms
+
+      <div role="status" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        {results.map((result, i) =>
+          servers[i] ? (
+            <div key={i} className="probe-result-row">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                <strong>{servers[i].name || servers[i].address}</strong>
+                <span className="field-help mono">{servers[i].address}</span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span
+                  className={result.ok ? 'badge badge-green badge-wrap' : 'badge badge-amber badge-wrap'}
+                >
+                  {result.ok ? 'Connected' : result.error || 'Failed'}
+                </span>
+                <span className="field-help mono tabular">{result.latency_ms} ms</span>
+              </div>
+            </div>
+          ) : null,
+        )}
+        {running && servers[results.length] && (
+          <div className="probe-result-row">
+            <span className="field-help mono">Testing {servers[results.length].address}…</span>
           </div>
-        ))}
-        {running && servers[results.length] && <span>Testing {servers[results.length].address}…</span>}
+        )}
       </div>
     </div>
   );
@@ -260,14 +302,16 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
   };
 
   const serverToRemove = removeIdx !== null ? servers[removeIdx] : null;
+  const maxConn = Math.max(50, ...servers.map((s) => s.connections || 0));
+  const totalConn = servers.filter((s) => s.enabled).reduce((acc, s) => acc + (s.connections || 0), 0);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       <div className="page-header">
         <div>
           <h1 className="page-title">Usenet Servers</h1>
           <p className="page-desc">
-            Configure main and backup NNTP providers with TLS, connection limits, retention, and live connection tests.
+            Primary and backup NNTP providers with TLS transport, connection pools, and live probes.
           </p>
         </div>
         <button
@@ -275,118 +319,157 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
           className="btn btn-primary"
           onClick={() => openEditor(-1, emptyServer())}
         >
-          <IconPlus /> Add Server
+          <IconPlus size={15} /> Add Server
         </button>
       </div>
 
-      {servers.length > 0 && <TestAll servers={servers} />}
-
       {stats && (
-        <div className="grid-3">
-          <div className="stat-card">
+        <div className="grid-4">
+          <div className="stat-card-surface">
+            <div className="stat-label">Active Pool</div>
+            <div className="stat-value tabular">{totalConn} conn</div>
+            <div className="field-help tabular">
+              {servers.filter((s) => s.enabled).length} of {servers.length} enabled
+            </div>
+          </div>
+          <div className="stat-card-surface">
             <div className="stat-label">Today / 7 Days</div>
-            <div className="stat-value tabular">
+            <div className="stat-value tabular" style={{ fontSize: 19 }}>
               {formatBytes(stats.providers.day)} / {formatBytes(stats.providers.week)}
             </div>
+            <div className="field-help">Downloaded volume</div>
           </div>
-          <div className="stat-card">
+          <div className="stat-card-surface">
             <div className="stat-label">30 Days / Total</div>
-            <div className="stat-value tabular">
+            <div className="stat-value tabular" style={{ fontSize: 19 }}>
               {formatBytes(stats.providers.month)} / {formatBytes(stats.providers.total)}
             </div>
+            <div className="field-help">Cumulative traffic</div>
           </div>
-          <div className="stat-card">
-            <div className="stat-label">Missing Articles / Errors</div>
-            <div className="stat-value tabular">
+          <div className="stat-card-surface">
+            <div className="stat-label">Missing / Errors</div>
+            <div className="stat-value tabular" style={{ fontSize: 19 }}>
               {stats.providers.missing} / {stats.providers.errors}
             </div>
+            <div className="field-help">Article telemetry</div>
           </div>
         </div>
       )}
 
-      <div className="card">
-        {servers.length === 0 ? (
-          <div className="empty-state">
-            <div>No Usenet servers configured yet. Add a primary NNTP provider or import from SABnzbd or NZBGet.</div>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => openEditor(-1, emptyServer())}
-            >
-              <IconPlus /> Add First Server
-            </button>
-          </div>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">Name</th>
-                  <th scope="col">Address</th>
-                  <th scope="col">Role</th>
-                  <th scope="col">Connections</th>
-                  <th scope="col">Transport</th>
-                  <th scope="col">Transferred</th>
-                  <th scope="col">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {servers.map((s, idx) => {
-                  const label = s.name || `server-${idx + 1}`;
-                  const st = stats?.providers.servers?.[s.name];
-                  return (
-                    <tr key={`${s.address}-${idx}`}>
-                      <td>
-                        <strong>{label}</strong>
-                        {!s.enabled && <span className="badge badge-muted" style={{ marginLeft: 6 }}>Disabled</span>}
-                      </td>
-                      <td className="mono">{s.address}</td>
-                      <td>
-                        <span className={s.backup ? 'badge badge-amber' : 'badge badge-sky'}>
-                          {s.backup ? 'Backup' : 'Main'}
-                        </span>
-                      </td>
-                      <td className="tabular">{s.connections}</td>
-                      <td>
-                        <span className={s.plaintext ? 'badge badge-amber' : 'badge badge-green'}>
-                          {s.plaintext ? (
-                            <><IconAlert size={13} /> Plaintext</>
-                          ) : (
-                            <><IconLock size={13} /> TLS</>
-                          )}
-                        </span>
-                      </td>
-                      <td className="tabular">
-                        {st ? `${formatBytes(st.day)} today · ${formatBytes(st.total)} total` : '0 B'}
-                      </td>
-                      <td>
-                        <div className="btn-row">
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            aria-label={`Edit server ${label}`}
-                            onClick={() => openEditor(idx, { ...s })}
-                          >
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-danger"
-                            aria-label={`Remove server ${label}`}
-                            onClick={() => setRemoveIdx(idx)}
-                          >
-                            <IconTrash /> Remove
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+      {servers.length > 0 && <TestAll servers={servers} />}
+
+      {servers.length === 0 ? (
+        <div className="card empty-state">
+          <IconServer size={32} />
+          <div>No Usenet servers configured yet. Add a primary NNTP provider or import from SABnzbd or NZBGet.</div>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => openEditor(-1, emptyServer())}
+          >
+            <IconPlus size={15} /> Add First Server
+          </button>
+        </div>
+      ) : (
+        <div className="grid-2">
+          {servers.map((s, idx) => {
+            const label = s.name || `server-${idx + 1}`;
+            const st = stats?.providers.servers?.[s.name];
+            const poolPct = Math.min(100, Math.max(6, Math.round((s.connections / maxConn) * 100)));
+
+            return (
+              <article
+                key={`${s.address}-${idx}`}
+                className="card"
+                style={{ display: 'flex', flexDirection: 'column', gap: 14, opacity: s.enabled ? 1 : 0.7 }}
+              >
+                <div className="card-header" style={{ marginBottom: 0 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className={`live-dot ${s.enabled ? '' : 'paused'}`} aria-hidden="true" />
+                      <h2 className="card-title">{label}</h2>
+                      <span className={s.backup ? 'badge badge-amber' : 'badge badge-sky'}>
+                        {s.backup ? 'Backup' : 'Primary'}
+                      </span>
+                      <span className={s.plaintext ? 'badge badge-amber' : 'badge badge-green'}>
+                        {s.plaintext ? (
+                          <><IconAlert size={12} /> Plaintext</>
+                        ) : (
+                          <><IconLock size={12} /> TLS</>
+                        )}
+                      </span>
+                      {!s.enabled && <span className="badge badge-muted">Disabled</span>}
+                    </div>
+                    <div className="field-help mono">{s.address}</div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      aria-label={`Edit server ${label}`}
+                      onClick={() => openEditor(idx, { ...s })}
+                    >
+                      <IconSliders size={13} /> Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-icon danger"
+                      aria-label={`Remove server ${label}`}
+                      title="Remove"
+                      onClick={() => setRemoveIdx(idx)}
+                    >
+                      <IconTrash size={15} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* M3 Rounded Connection Pool Bar */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                    <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>Connection pool</span>
+                    <span className="mono tabular" style={{ fontWeight: 700 }}>{s.connections} threads</span>
+                  </div>
+                  <div className="m3-progress" aria-hidden="true">
+                    <div
+                      className={`m3-prog-fill ${s.backup ? 'state-held' : 'state-downloading'}`}
+                      style={{ width: `${poolPct}%` }}
+                    />
+                    {poolPct < 100 && <div className="m3-prog-track" />}
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    paddingTop: 10,
+                    borderTop: '1px solid var(--md-outline-var)',
+                    fontSize: 12,
+                  }}
+                >
+                  <div className="tabular mono" style={{ color: 'var(--text-secondary)' }}>
+                    {st ? `${formatBytes(st.day)} today · ${formatBytes(st.total)} total` : '0 B transferred'}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {st && (st.missing > 0 || st.errors > 0) && (
+                      <span className="badge badge-amber tabular">
+                        {st.missing} miss · {st.errors} err
+                      </span>
+                    )}
+                    {s.retention > 0 && (
+                      <span className="badge badge-muted tabular">{s.retention}d retention</span>
+                    )}
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
 
       <Modal
         open={editingIdx !== null}
@@ -415,6 +498,7 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
                 id="srv-addr"
                 type="text"
                 required
+                className="mono"
                 placeholder="news.example.org:563"
                 value={draft.address}
                 aria-invalid={Boolean(fieldErrors['srv-addr']) || undefined}
@@ -475,14 +559,14 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
               <span id="srv-pass-help" className="field-help">
                 {draft.has_password
                   ? 'Leave empty to keep the stored password, or type a new password to replace it.'
-                  : 'Stored encrypted-at-rest permissions (0600) in config.toml and scrubbed from logs.'}
+                  : 'Stored with mode 0600 permissions in config.toml and scrubbed from logs.'}
               </span>
             </div>
           </div>
 
           <div className="grid-2">
             <div className="field">
-              <label htmlFor="srv-conn">Connections (1–100)</label>
+              <label htmlFor="srv-conn">Connections (1–500)</label>
               <input
                 id="srv-conn"
                 type="number"
@@ -556,7 +640,7 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
               <div className={`alert ${testResult.ok ? 'alert-ok' : 'alert-error'}`} role={testResult.ok ? 'status' : 'alert'}>
                 {testResult.ok ? (
                   <>
-                    <IconCheck />
+                    <IconShield />
                     <span>Connection verified ({testResult.latency_ms} ms)</span>
                   </>
                 ) : (
@@ -569,9 +653,9 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
             )}
           </div>
 
-          <div className="btn-row" style={{ justifyContent: 'space-between' }}>
+          <div className="btn-row" style={{ justifyContent: 'space-between', paddingTop: 4 }}>
             <button type="button" className="btn" disabled={testing || saving} onClick={() => runTest(draft)}>
-              {testing ? 'Testing...' : 'Test Connection'}
+              <IconZap size={14} /> {testing ? 'Testing...' : 'Test Connection'}
             </button>
             <div className="btn-row">
               <button type="button" className="btn" disabled={saving} onClick={() => setEditingIdx(null)}>

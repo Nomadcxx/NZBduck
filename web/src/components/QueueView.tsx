@@ -1,7 +1,8 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   apiFetch,
   CategoryView,
+  DiskResponse,
   formatBytes,
   formatDuration,
   formatSpeed,
@@ -13,40 +14,95 @@ import {
   IconAlert,
   IconArrowDown,
   IconArrowUp,
+  IconCheck,
+  IconDisk,
+  IconFolder,
+  IconGlobe,
   IconLock,
   IconPause,
   IconPlay,
-  IconPlus,
   IconTrash,
+  IconUpload,
 } from '../icons';
+import { BrandIcon } from './Brand';
 import { ConfirmDialog, ErrorSummary, FormFieldError, Modal } from './Modal';
+import { Sparkline } from './Sparkline';
 
 interface Props {
   queue: QueueResponse | null;
+  speedHistory: number[];
   categories: CategoryView[];
+  disk: DiskResponse | null;
+  liveUpdates: boolean;
+  lastUpdated: string;
+  addSignal: number;
+  onToggleLive: () => void;
+  onOpenDisk: () => void;
   onRefresh: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
-function stateBadge(state: string) {
+function stateKind(state: string): 'downloading' | 'postproc' | 'held' | 'waiting' {
   switch (state) {
     case 'downloading':
     case 'checking':
-      return 'badge badge-sky';
+      return 'downloading';
     case 'verifying':
     case 'repairing':
     case 'extracting':
     case 'publishing':
-      return 'badge badge-violet';
+      return 'postproc';
     case 'held':
     case 'discarding':
+      return 'held';
+    default:
+      return 'waiting';
+  }
+}
+
+function stateBadge(state: string) {
+  switch (stateKind(state)) {
+    case 'downloading':
+      return 'badge badge-sky';
+    case 'postproc':
+      return 'badge badge-violet';
+    case 'held':
       return 'badge badge-amber';
     default:
       return 'badge badge-muted';
   }
 }
 
-export const QueueView: React.FC<Props> = ({ queue, categories, onRefresh, onNotify }) => {
+function splitSpeed(bps: number): { num: string; unit: string } {
+  const formatted = formatSpeed(bps);
+  const idx = formatted.indexOf(' ');
+  if (idx < 0) return { num: formatted, unit: '' };
+  return { num: formatted.slice(0, idx), unit: formatted.slice(idx + 1) };
+}
+
+function shortVolume(path?: string): string {
+  if (!path) return 'download root';
+  const parts = path.split('/').filter(Boolean);
+  if (parts[0] === 'mnt' && parts[1]) return parts[1];
+  if (parts[0] === 'media' && parts[2]) return parts[2];
+  if (parts[0] === 'media' && parts[1]) return parts[1];
+  if (parts.length >= 2) return `/${parts[0]}/${parts[1]}`;
+  return path;
+}
+
+export const QueueView: React.FC<Props> = ({
+  queue,
+  speedHistory,
+  categories,
+  disk,
+  liveUpdates,
+  lastUpdated,
+  addSignal,
+  onToggleLive,
+  onOpenDisk,
+  onRefresh,
+  onNotify,
+}) => {
   const [showAdd, setShowAdd] = useState(false);
   const [addMode, setAddMode] = useState<'file' | 'url'>('file');
   const [nzbFile, setNzbFile] = useState<File | null>(null);
@@ -57,17 +113,81 @@ export const QueueView: React.FC<Props> = ({ queue, categories, onRefresh, onNot
   const [addErrors, setAddErrors] = useState<FormFieldError[]>([]);
   const [busy, setBusy] = useState(false);
 
-  // Inline password supply state keyed by job ID (plus show/hide toggle)
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
+  const prevAddSignal = useRef(addSignal);
+
   const [inlinePw, setInlinePw] = useState<Record<number, string>>({});
   const [showInlinePw, setShowInlinePw] = useState<Record<number, boolean>>({});
   const [discardTarget, setDiscardTarget] = useState<QueueItem | null>(null);
   const [discardBusy, setDiscardBusy] = useState(false);
   const addSummaryRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    if (addSignal > prevAddSignal.current) {
+      prevAddSignal.current = addSignal;
+      setAddMode('file');
+      setAddErrors([]);
+      setShowAdd(true);
+    }
+  }, [addSignal]);
+
   const items = queue?.items || [];
   const boundCatSet = new Set(categories.filter((c) => c.bound).map((c) => c.name));
   const boundCats = categories.filter((c) => c.bound || c.name === 'default').map((c) => c.name);
   const catOptions = boundCats.length > 0 ? boundCats : ['default'];
+
+  // Window-wide drag-and-drop for .nzb files
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) =>
+      Array.from(e.dataTransfer?.types || []).includes('Files');
+
+    const onDragEnter = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth.current += 1;
+      setDragging(true);
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth.current = Math.max(0, dragDepth.current - 1);
+      if (dragDepth.current === 0) setDragging(false);
+    };
+    const onDrop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth.current = 0;
+      setDragging(false);
+      const dropped = e.dataTransfer?.files?.[0];
+      if (!dropped) return;
+      setAddMode('file');
+      setNzbFile(dropped);
+      setAddErrors([]);
+      setShowAdd(true);
+    };
+
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, []);
+
+  const openAddModal = (mode: 'file' | 'url') => {
+    setAddMode(mode);
+    setAddErrors([]);
+    setShowAdd(true);
+  };
 
   const action = async (fn: () => Promise<unknown>, okMsg: string) => {
     try {
@@ -177,222 +297,299 @@ export const QueueView: React.FC<Props> = ({ queue, categories, onRefresh, onNot
 
   const addErr = (id: string) => addErrors.find((e) => e.fieldId === id)?.message;
 
+  const speed = queue?.speed_bytes_per_sec || 0;
+  const speedParts = splitSpeed(speed);
+  const totalRemaining = items.reduce((acc, it) => acc + Math.max(0, it.remaining_bytes || 0), 0);
+  const totalEta = speed > 0 && totalRemaining > 0 ? Math.round(totalRemaining / speed) : 0;
+  const warnCount = (disk?.warnings || []).length;
+  const boundCount = categories.filter((c) => c.bound).length;
+
+  const downloadingItem =
+    items.find((i) => i.id === queue?.active_job && stateKind(i.state) === 'downloading') ||
+    items.find((i) => stateKind(i.state) === 'downloading');
+  const postProcItem =
+    items.find((i) => i.id === queue?.post_job && stateKind(i.state) === 'postproc') ||
+    items.find((i) => stateKind(i.state) === 'postproc');
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      {dragging && (
+        <div className="drop-overlay" role="status" aria-live="polite">
+          <div className="drop-overlay-box">
+            <BrandIcon size={56} />
+            <h2 className="empty-hero-title">Drop .nzb file to add to queue</h2>
+            <p className="empty-hero-desc">
+              Release anywhere to open the Add NZB dialog pre-loaded with your file.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Calm M3 Page Header — Single Authoritative Control Strip */}
       <div className="page-header">
         <div>
           <h1 className="page-title">Download Queue</h1>
-          <p className="page-desc">
-            {queue?.paused
-              ? `Queue globally paused${queue.pause_until ? ` until ${formatTimestamp(queue.pause_until)}` : ''}`
-              : 'Worker active'} · Speed{' '}
-            <span className="tabular">{formatSpeed(queue?.speed_bytes_per_sec || 0)}</span>
-            {queue && queue.rate_limit_bytes > 0 ? ` (limit ${formatSpeed(queue.rate_limit_bytes)})` : ''}
-            {queue?.paused_pp ? ' · Post-processing paused' : ''}
+          <p className="page-desc tabular">
+            {liveUpdates ? 'Live telemetry' : 'Polling paused'}
+            {disk ? ` · ${formatBytes(disk.report.available)} free on ${shortVolume(disk.report.path)}` : ''}
+            {lastUpdated ? ` · ${lastUpdated}` : ''}
           </p>
         </div>
+
         <div className="btn-row">
-          {queue?.paused ? (
+          {warnCount > 0 && (
             <button
               type="button"
-              className="btn"
+              className="btn btn-sm btn-warn"
+              onClick={onOpenDisk}
+            >
+              <IconAlert size={14} />
+              <span>{warnCount} Disk {warnCount === 1 ? 'Notice' : 'Notices'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            aria-pressed={!liveUpdates}
+            title={lastUpdated ? `Last updated ${lastUpdated}` : 'Toggle live polling'}
+            onClick={onToggleLive}
+          >
+            <span className={`live-dot ${liveUpdates ? '' : 'paused'}`} aria-hidden="true" />
+            <span>{liveUpdates ? 'Live' : 'Paused'}</span>
+          </button>
+
+          {/* M3 Segmented Queue Control */}
+          <div className="m3-seg" role="group" aria-label="Queue playback controls">
+            <button
+              type="button"
+              className={`m3-seg-btn ${!queue?.paused ? 'active' : ''}`}
+              aria-pressed={!queue?.paused}
               onClick={() => action(() => apiFetch('/api/v1/queue/resume', { method: 'POST' }), 'Queue resumed')}
             >
-              <IconPlay /> Resume All
+              Running
             </button>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => action(() => apiFetch('/api/v1/queue/pause', { method: 'POST', body: '{}' }), 'Queue paused')}
-              >
-                <IconPause /> Pause All
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() =>
-                  action(
-                    () => apiFetch('/api/v1/queue/pause', { method: 'POST', body: JSON.stringify({ minutes: 30 }) }),
-                    'Queue paused for 30 minutes',
-                  )
-                }
-              >
-                Pause 30m
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            className="btn btn-sm"
-            aria-pressed={Boolean(queue?.paused_pp)}
-            onClick={() =>
-              action(
-                () => apiFetch(queue?.paused_pp ? '/api/v1/queue/resume-pp' : '/api/v1/queue/pause-pp', { method: 'POST' }),
-                queue?.paused_pp ? 'Post-processing resumed' : 'Post-processing paused',
-              )
-            }
-          >
-            {queue?.paused_pp ? 'Resume PP' : 'Pause PP'}
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => {
-              setAddErrors([]);
-              setShowAdd(true);
-            }}
-          >
-            <IconPlus /> Add NZB
-          </button>
+            <button
+              type="button"
+              className={`m3-seg-btn ${queue?.paused && !queue?.pause_until ? 'active' : ''}`}
+              aria-pressed={Boolean(queue?.paused && !queue?.pause_until)}
+              onClick={() => action(() => apiFetch('/api/v1/queue/pause', { method: 'POST', body: '{}' }), 'Queue paused')}
+            >
+              Pause All
+            </button>
+            <button
+              type="button"
+              className={`m3-seg-btn ${Boolean(queue?.paused && queue?.pause_until) ? 'active' : ''}`}
+              aria-pressed={Boolean(queue?.paused && queue?.pause_until)}
+              onClick={() =>
+                action(
+                  () => apiFetch('/api/v1/queue/pause', { method: 'POST', body: JSON.stringify({ minutes: 30 }) }),
+                  'Queue paused for 30 minutes',
+                )
+              }
+            >
+              30m
+            </button>
+            <button
+              type="button"
+              className={`m3-seg-btn ${queue?.paused_pp ? 'active' : ''}`}
+              aria-pressed={Boolean(queue?.paused_pp)}
+              onClick={() =>
+                action(
+                  () =>
+                    apiFetch(queue?.paused_pp ? '/api/v1/queue/resume-pp' : '/api/v1/queue/pause-pp', {
+                      method: 'POST',
+                    }),
+                  queue?.paused_pp ? 'Post-processing resumed' : 'Post-processing paused',
+                )
+              }
+            >
+              {queue?.paused_pp ? 'PP Paused' : 'Pause PP'}
+            </button>
+          </div>
         </div>
       </div>
 
-      <div className="card">
-        {items.length === 0 ? (
-          <div className="empty-state">
-            <div>Queue is empty. Upload an NZB, fetch one by URL, or connect Sonarr, Radarr, or Prowlarr.</div>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => {
-                setAddErrors([]);
-                setShowAdd(true);
-              }}
-            >
-              <IconPlus /> Add NZB
+      {/* M3 Tonal Telemetry Hero — Zero Borders, Frameless Sparkline */}
+      <section className="m3-hero" aria-label="Live throughput telemetry">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
+          <div className="section-kicker">
+            {queue?.paused
+              ? `Queue paused${queue.pause_until ? ` until ${formatTimestamp(queue.pause_until)}` : ''}`
+              : 'Active Throughput'}
+          </div>
+          <div className="m3-speed-display tabular">
+            <span>{speedParts.num}</span>
+            <span className="m3-speed-unit">{speedParts.unit}</span>
+          </div>
+          <div className="field-help tabular" style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
+            {items.length} {items.length === 1 ? 'job' : 'jobs'} · {formatBytes(totalRemaining)} remaining
+            {totalEta > 0 ? ` · ETA ${formatDuration(totalEta)}` : ''}
+          </div>
+          {(downloadingItem || postProcItem || queue?.paused_pp) && (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+              {downloadingItem && (
+                <span className="badge badge-sky tabular">
+                  Downloading · #{downloadingItem.id} ({downloadingItem.percentage}%)
+                </span>
+              )}
+              {postProcItem && (
+                <span className="badge badge-violet">
+                  {postProcItem.sab_status} · #{postProcItem.id}
+                </span>
+              )}
+              {queue?.paused_pp && <span className="badge badge-amber">Post-Processing Paused</span>}
+            </div>
+          )}
+        </div>
+
+        <Sparkline
+          samples={speedHistory}
+          rateLimitBytes={queue?.rate_limit_bytes || 0}
+        />
+      </section>
+
+      {/* Unified M3 Queue List Surface OR Charismatic DankDuck Ready State */}
+      {items.length === 0 ? (
+        <section className="empty-hero" aria-label="Empty queue status">
+          <BrandIcon size={60} />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'center' }}>
+            <h2 className="empty-hero-title">Queue is clear — ready for full-speed transfers</h2>
+            <p className="empty-hero-desc">
+              Drop an <span className="mono">.nzb</span> file onto this window, fetch one from a URL, or let Sonarr, Radarr, and Prowlarr send releases automatically.
+            </p>
+          </div>
+          <div className="btn-row" style={{ justifyContent: 'center' }}>
+            <button type="button" className="btn btn-primary" onClick={() => openAddModal('file')}>
+              <IconUpload size={15} /> Add NZB File
+            </button>
+            <button type="button" className="btn" onClick={() => openAddModal('url')}>
+              <IconGlobe size={15} /> Fetch NZB URL
             </button>
           </div>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Order</th>
-                  <th>Job</th>
-                  <th>State</th>
-                  <th>Progress</th>
-                  <th>Category</th>
-                  <th>Priority</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((item, idx) => (
-                  <tr key={item.id}>
-                    <td>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                        <span className="tabular" style={{ minWidth: 20 }}>{idx + 1}</span>
-                        <button
-                          type="button"
-                          className="btn btn-icon"
-                          disabled={idx === 0}
-                          aria-label={`Move ${item.name} up`}
-                          onClick={() =>
-                            action(
-                              () =>
-                                apiFetch('/api/v1/queue/reorder', {
-                                  method: 'POST',
-                                  body: JSON.stringify({ id: item.id, position: idx - 1 }),
-                                }),
-                              `Moved job #${item.id} up`,
-                            )
-                          }
-                        >
-                          <IconArrowUp />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-icon"
-                          disabled={idx === items.length - 1}
-                          aria-label={`Move ${item.name} down`}
-                          onClick={() =>
-                            action(
-                              () =>
-                                apiFetch('/api/v1/queue/reorder', {
-                                  method: 'POST',
-                                  body: JSON.stringify({ id: item.id, position: idx + 1 }),
-                                }),
-                              `Moved job #${item.id} down`,
-                            )
-                          }
-                        >
-                          <IconArrowDown />
-                        </button>
-                      </div>
-                    </td>
-                    <td style={{ minWidth: 250 }}>
-                      <div style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{item.name}</div>
-                      <div className="field-help tabular">
-                        #{item.id} · {item.files} files · {formatBytes(item.bytes)}
+          <div className="btn-row" style={{ justifyContent: 'center', marginTop: 4 }}>
+            <span className="badge badge-green">
+              <IconCheck size={13} /> SAB API Ready
+            </span>
+            <span className="badge badge-muted tabular">
+              <IconFolder size={13} /> {boundCount} Bound {boundCount === 1 ? 'Root' : 'Roots'}
+            </span>
+            {disk && (
+              <span className="badge badge-sky tabular">
+                <IconDisk size={13} /> {formatBytes(disk.report.available)} Free
+              </span>
+            )}
+          </div>
+        </section>
+      ) : (
+        <section className="list-surface" aria-label="Active and queued jobs">
+          <div className="list-surface-head">
+            <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-secondary)' }}>
+              Active &amp; Queued Jobs
+            </span>
+            <div className="btn-row">
+              <span className="field-help hide-mobile">Drop .nzb anywhere to enqueue</span>
+              <button type="button" className="btn btn-xs btn-ghost" onClick={() => openAddModal('url')}>
+                <IconGlobe size={13} /> Fetch URL
+              </button>
+            </div>
+          </div>
+
+          <div role="list">
+            {items.map((item, idx) => {
+              const kind = stateKind(item.state);
+              const pct = Math.max(0, Math.min(100, item.percentage));
+
+              return (
+                <article key={item.id} role="listitem" className="list-row">
+                  <div className="queue-row-top">
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="queue-row-title">{item.name}</div>
+                      <div className="queue-row-sub mono tabular">
+                        #{item.id} · {item.files} files · {formatBytes(item.done_bytes)} / {formatBytes(item.bytes)}
                         {item.reserved > 0 ? ` · reserved ${formatBytes(item.reserved)}` : ''}
-                      </div>
-                      {item.reason && (
-                        <div className="field-help" style={{ color: 'var(--status-warning-fg)', marginTop: 3 }}>
-                          {item.reason}
-                        </div>
-                      )}
-                      {item.cleanup && (
-                        <div className="field-help" style={{ color: 'var(--status-danger-fg)', marginTop: 3 }}>
-                          <IconAlert size={13} /> {item.cleanup}
-                        </div>
-                      )}
-                      {item.password_until && (
-                        <form className="inline-pw-form" onSubmit={(e) => submitInlinePassword(e, item)}>
-                          <label htmlFor={`inline-pw-${item.id}`} className="sr-only">
-                            Archive password for {item.name}
-                          </label>
-                          <input
-                            id={`inline-pw-${item.id}`}
-                            type={showInlinePw[item.id] ? 'text' : 'password'}
-                            placeholder="Archive password..."
-                            className="inline-pw-input"
-                            value={inlinePw[item.id] || ''}
-                            onChange={(e) => setInlinePw((p) => ({ ...p, [item.id]: e.target.value }))}
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            aria-pressed={Boolean(showInlinePw[item.id])}
-                            aria-label={`${showInlinePw[item.id] ? 'Hide' : 'Show'} archive password for ${item.name}`}
-                            onClick={() => setShowInlinePw((p) => ({ ...p, [item.id]: !p[item.id] }))}
-                          >
-                            {showInlinePw[item.id] ? 'Hide' : 'Show'}
-                          </button>
-                          <button type="submit" className="btn btn-sm btn-primary">
-                            <IconLock size={14} /> Unlock
-                          </button>
-                          <span className="field-help">
-                            Expires {formatTimestamp(item.password_until)}
-                          </span>
-                        </form>
-                      )}
-                    </td>
-                    <td>
-                      <span className={stateBadge(item.state)}>{item.sab_status}</span>
-                      {item.request && (
-                        <div className="field-help">pending: {item.request}</div>
-                      )}
-                    </td>
-                    <td style={{ minWidth: 165 }}>
-                      <div
-                        className="progress-track"
-                        role="progressbar"
-                        aria-valuenow={item.percentage}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-label={`${item.name} progress ${item.percentage}%`}
-                      >
-                        <div className="progress-fill" style={{ width: `${item.percentage}%` }} />
-                      </div>
-                      <div className="field-help tabular" style={{ marginTop: 4 }}>
-                        {item.percentage}% · {formatBytes(item.remaining_bytes)} left
                         {item.eta_seconds > 0 ? ` · ETA ${formatDuration(item.eta_seconds)}` : ''}
+                        {item.attempt > 1 ? ` · att ${item.attempt}` : ''}
                       </div>
-                    </td>
-                    <td>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                      {item.request && <span className="badge badge-muted">pending: {item.request}</span>}
+                      <span className={`${stateBadge(item.state)} tabular`}>
+                        {item.sab_status} · {pct}%
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* M3 Expressive Progress Indicator (rounded track + gap + stop dot) */}
+                  <div
+                    className="m3-progress"
+                    role="progressbar"
+                    aria-valuenow={pct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-label={`${item.name} progress ${pct}%`}
+                  >
+                    {pct > 0 && (
+                      <div className={`m3-prog-fill state-${kind}`} style={{ width: `${pct}%` }} />
+                    )}
+                    {pct < 100 && <div className="m3-prog-track" />}
+                  </div>
+
+                  {item.reason && !item.password_until && (
+                    <div className="field-help" style={{ color: 'var(--status-warning-fg)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <IconAlert size={14} />
+                      <span>{item.reason}</span>
+                    </div>
+                  )}
+                  {item.cleanup && (
+                    <div className="field-help" style={{ color: 'var(--status-danger-fg)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <IconAlert size={14} />
+                      <span>{item.cleanup}</span>
+                    </div>
+                  )}
+
+                  {/* M3 Tonal Encrypted Archive Unlock Sub-Card */}
+                  {item.password_until && (
+                    <div className="unlock-panel">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600 }}>
+                        <IconLock size={15} />
+                        <span>
+                          {item.reason || 'Encrypted archive — password required'} (expires {formatTimestamp(item.password_until)})
+                        </span>
+                      </div>
+                      <form className="inline-pw-form" onSubmit={(e) => submitInlinePassword(e, item)}>
+                        <label htmlFor={`inline-pw-${item.id}`} className="sr-only">
+                          Archive password for {item.name}
+                        </label>
+                        <input
+                          id={`inline-pw-${item.id}`}
+                          type={showInlinePw[item.id] ? 'text' : 'password'}
+                          placeholder="Archive password..."
+                          className="inline-pw-input"
+                          value={inlinePw[item.id] || ''}
+                          onChange={(e) => setInlinePw((p) => ({ ...p, [item.id]: e.target.value }))}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          aria-pressed={Boolean(showInlinePw[item.id])}
+                          aria-label={`${showInlinePw[item.id] ? 'Hide' : 'Show'} archive password for ${item.name}`}
+                          onClick={() => setShowInlinePw((p) => ({ ...p, [item.id]: !p[item.id] }))}
+                        >
+                          {showInlinePw[item.id] ? 'Hide' : 'Show'}
+                        </button>
+                        <button type="submit" className="btn btn-sm btn-primary">
+                          Unlock
+                        </button>
+                      </form>
+                    </div>
+                  )}
+
+                  {/* Calm Borderless M3 Action Row */}
+                  <div className="queue-row-foot">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <select
+                        className="select-chip"
                         aria-label={`Category for ${item.name}`}
                         value={item.category}
                         disabled={!canChangeCategory(item)}
@@ -416,9 +613,9 @@ export const QueueView: React.FC<Props> = ({ queue, categories, onRefresh, onNot
                           <option key={c} value={c}>{c}</option>
                         ))}
                       </select>
-                    </td>
-                    <td>
+
                       <select
+                        className="select-chip"
                         aria-label={`Priority for ${item.name}`}
                         value={String(item.priority)}
                         onChange={(e) =>
@@ -436,99 +633,142 @@ export const QueueView: React.FC<Props> = ({ queue, categories, onRefresh, onNot
                         <option value="0">Normal</option>
                         <option value="1">High</option>
                       </select>
-                    </td>
-                    <td>
-                      <div className="btn-row">
-                        {item.password_until ? null : item.state === 'held' ? (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              aria-label={`Resume ${item.name}`}
-                              onClick={() =>
-                                action(
-                                  () => apiFetch(`/api/v1/queue/${item.id}/resume`, { method: 'POST' }),
-                                  `Resumed job #${item.id}`,
-                                )
-                              }
-                            >
-                              <IconPlay /> Resume
-                            </button>
-                            {item.reason?.includes('repeat-failure cap') && (
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-primary"
-                                aria-label={`Force one attempt for ${item.name}`}
-                                onClick={() =>
-                                  action(
-                                    () => apiFetch(`/api/v1/queue/${item.id}/force`, { method: 'POST' }),
-                                    `Forced one attempt for job #${item.id}`,
-                                  )
-                                }
-                              >
-                                Force Once
-                              </button>
-                            )}
-                          </>
-                        ) : (
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                      <button
+                        type="button"
+                        className="btn btn-icon"
+                        disabled={idx === 0}
+                        aria-label={`Move ${item.name} up`}
+                        title="Move up"
+                        onClick={() =>
+                          action(
+                            () =>
+                              apiFetch('/api/v1/queue/reorder', {
+                                method: 'POST',
+                                body: JSON.stringify({ id: item.id, position: idx - 1 }),
+                              }),
+                            `Moved job #${item.id} up`,
+                          )
+                        }
+                      >
+                        <IconArrowUp />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-icon"
+                        disabled={idx === items.length - 1}
+                        aria-label={`Move ${item.name} down`}
+                        title="Move down"
+                        onClick={() =>
+                          action(
+                            () =>
+                              apiFetch('/api/v1/queue/reorder', {
+                                method: 'POST',
+                                body: JSON.stringify({ id: item.id, position: idx + 1 }),
+                              }),
+                            `Moved job #${item.id} down`,
+                          )
+                        }
+                      >
+                        <IconArrowDown />
+                      </button>
+
+                      {item.password_until ? null : item.state === 'held' ? (
+                        <>
                           <button
                             type="button"
-                            className="btn btn-sm"
-                            aria-label={`Pause ${item.name}`}
+                            className="btn btn-icon"
+                            aria-label={`Resume ${item.name}`}
+                            title="Resume"
                             onClick={() =>
                               action(
-                                () => apiFetch(`/api/v1/queue/${item.id}/pause`, { method: 'POST' }),
-                                `Paused job #${item.id}`,
+                                () => apiFetch(`/api/v1/queue/${item.id}/resume`, { method: 'POST' }),
+                                `Resumed job #${item.id}`,
                               )
                             }
                           >
-                            <IconPause /> Pause
+                            <IconPlay />
                           </button>
-                        )}
+                          {item.reason?.includes('repeat-failure cap') && (
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-primary"
+                              aria-label={`Force one attempt for ${item.name}`}
+                              onClick={() =>
+                                action(
+                                  () => apiFetch(`/api/v1/queue/${item.id}/force`, { method: 'POST' }),
+                                  `Forced one attempt for job #${item.id}`,
+                                )
+                              }
+                            >
+                              Force Once
+                            </button>
+                          )}
+                        </>
+                      ) : (
                         <button
                           type="button"
-                          className="btn btn-sm btn-danger"
-                          aria-label={`Discard ${item.name}`}
-                          onClick={() => setDiscardTarget(item)}
+                          className="btn btn-icon"
+                          aria-label={`Pause ${item.name}`}
+                          title="Pause"
+                          onClick={() =>
+                            action(
+                              () => apiFetch(`/api/v1/queue/${item.id}/pause`, { method: 'POST' }),
+                              `Paused job #${item.id}`,
+                            )
+                          }
                         >
-                          <IconTrash /> Discard
+                          <IconPause />
                         </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                      )}
+
+                      <button
+                        type="button"
+                        className="btn btn-icon danger"
+                        aria-label={`Discard ${item.name}`}
+                        title="Discard"
+                        onClick={() => setDiscardTarget(item)}
+                      >
+                        <IconTrash />
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
           </div>
-        )}
-      </div>
+        </section>
+      )}
 
       <Modal
         open={showAdd}
         title="Add NZB to Queue"
-        description="Upload an .nzb file or fetch one from an HTTP(S) URL. Passwords stay private."
+        description="Upload an .nzb file or fetch one from an HTTP(S) URL. Archive passwords stay private."
         onClose={() => setShowAdd(false)}
       >
         <form onSubmit={submitAdd} noValidate style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <ErrorSummary errors={addErrors} summaryRef={addSummaryRef} />
-          <div className="btn-row" role="group" aria-label="NZB source type">
+          <div className="m3-seg" role="group" aria-label="NZB source type" style={{ width: 'fit-content' }}>
             <button
               type="button"
-              className={`btn btn-sm ${addMode === 'file' ? 'btn-primary' : ''}`}
+              className={`m3-seg-btn ${addMode === 'file' ? 'active' : ''}`}
               aria-pressed={addMode === 'file'}
               onClick={() => { setAddMode('file'); setAddErrors([]); }}
             >
-              Upload NZB File
+              <IconUpload size={14} /> Upload File
             </button>
             <button
               type="button"
-              className={`btn btn-sm ${addMode === 'url' ? 'btn-primary' : ''}`}
+              className={`m3-seg-btn ${addMode === 'url' ? 'active' : ''}`}
               aria-pressed={addMode === 'url'}
               onClick={() => { setAddMode('url'); setAddErrors([]); }}
             >
-              Fetch NZB URL
+              <IconGlobe size={14} /> Fetch URL
             </button>
           </div>
+
           {addMode === 'file' ? (
             <div className="field">
               <label htmlFor="nzb-file-input">NZB file (.nzb, max 32 MiB) *</label>
@@ -540,7 +780,14 @@ export const QueueView: React.FC<Props> = ({ queue, categories, onRefresh, onNot
                 aria-describedby={addErr('nzb-file-input') ? 'nzb-file-err' : undefined}
                 onChange={(e) => setNzbFile(e.target.files?.[0] || null)}
               />
-              {addErr('nzb-file-input') && <p id="nzb-file-err" className="field-error">{addErr('nzb-file-input')}</p>}
+              {nzbFile && (
+                <span className="field-help mono">
+                  Selected: {nzbFile.name} ({formatBytes(nzbFile.size)})
+                </span>
+              )}
+              {addErr('nzb-file-input') && (
+                <p id="nzb-file-err" className="field-error">{addErr('nzb-file-input')}</p>
+              )}
             </div>
           ) : (
             <div className="field">
@@ -554,12 +801,15 @@ export const QueueView: React.FC<Props> = ({ queue, categories, onRefresh, onNot
                 value={nzbUrl}
                 onChange={(e) => setNzbUrl(e.target.value)}
               />
-              {addErr('nzb-url-input') && <p id="nzb-url-err" className="field-error">{addErr('nzb-url-input')}</p>}
+              {addErr('nzb-url-input') && (
+                <p id="nzb-url-err" className="field-error">{addErr('nzb-url-input')}</p>
+              )}
               <span id="nzb-url-help" className="field-help">
                 Private/LAN URLs require an explicit allowlist entry in General Settings.
               </span>
             </div>
           )}
+
           <div className="grid-2">
             <div className="field">
               <label htmlFor="add-cat">Category</label>
@@ -578,11 +828,13 @@ export const QueueView: React.FC<Props> = ({ queue, categories, onRefresh, onNot
               </select>
             </div>
           </div>
+
           <div className="field">
             <label htmlFor="add-pw">Archive password (optional, kept private)</label>
             <input id="add-pw" type="password" value={addPw} onChange={(e) => setAddPw(e.target.value)} />
           </div>
-          <div className="btn-row" style={{ justifyContent: 'flex-end' }}>
+
+          <div className="btn-row modal-footer-actions">
             <button type="button" className="btn" onClick={() => setShowAdd(false)}>Cancel</button>
             <button type="submit" className="btn btn-primary" disabled={busy}>
               {busy ? 'Adding...' : 'Add to Queue'}

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   apiFetch,
   formatTimestamp,
@@ -7,7 +7,26 @@ import {
   setCSRFToken,
   SettingsView as SettingsData,
 } from '../api';
-import { IconAlert, IconCheck, IconCopy, IconPause, IconPlay, IconRefresh } from '../icons';
+import {
+  IconAlert,
+  IconCheck,
+  IconCopy,
+  IconDisk,
+  IconDownload,
+  IconEye,
+  IconEyeOff,
+  IconFolder,
+  IconGlobe,
+  IconInfo,
+  IconKey,
+  IconLock,
+  IconPause,
+  IconPlay,
+  IconRefresh,
+  IconSearch,
+  IconShield,
+  IconTerminal,
+} from '../icons';
 import { ConfirmDialog, ErrorSummary, FormFieldError } from './Modal';
 import { TestAll } from './ServersView';
 
@@ -240,172 +259,219 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
         </form>
       )}
 
-      <form className="card" onSubmit={save} noValidate style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <form onSubmit={save} noValidate style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         <ErrorSummary errors={errorList} summaryRef={errorSummaryRef} />
 
         <div className="grid-2">
-          <div className="field">
-            <label htmlFor="set-statedir">State directory (read-only)</label>
-            <input id="set-statedir" type="text" readOnly className="mono" value={data.state_dir} />
-          </div>
-          <div className="field">
-            <label htmlFor="set-dlroot">Download root (bound, read-only)</label>
-            <input id="set-dlroot" type="text" readOnly className="mono" value={data.download_root || 'Not bound'} />
-          </div>
-        </div>
+          {/* Section 1: Disk Safety & RAM Staging */}
+          <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="card-header" style={{ marginBottom: 0 }}>
+              <div>
+                <h2 className="card-title"><IconDisk size={16} /> Disk Safety &amp; Performance</h2>
+                <p className="card-subtitle">Bound paths, space reservations, and transfer controls.</p>
+              </div>
+            </div>
 
-        <div className="grid-3">
-          <div className="field">
-            <label htmlFor="set-floor">Safety floor (GiB)</label>
-            <input
-              id="set-floor"
-              type="number"
-              step="0.25"
-              min="0.01"
-              value={floorGiB}
-              aria-invalid={Boolean(fieldErrors['set-floor']) || undefined}
-              aria-describedby={fieldErrors['set-floor'] ? 'set-floor-err' : 'set-floor-help'}
-              onChange={(e) => setFloorGiB(e.target.value)}
-            />
-            {fieldErrors['set-floor'] ? (
-              <p id="set-floor-err" className="field-error">{fieldErrors['set-floor']}</p>
-            ) : (
-              <span id="set-floor-help" className="field-help">New allocations pause before pushing any filesystem below this floor.</span>
-            )}
-          </div>
-          <div className="field">
-            <label htmlFor="set-rate">Global speed limit (MiB/s, 0 = unlimited)</label>
-            <input
-              id="set-rate"
-              type="number"
-              step="0.5"
-              min="0"
-              value={rateMBs}
-              aria-invalid={Boolean(fieldErrors['set-rate']) || undefined}
-              aria-describedby={fieldErrors['set-rate'] ? 'set-rate-err' : undefined}
-              onChange={(e) => setRateMBs(e.target.value)}
-            />
-            {fieldErrors['set-rate'] && <p id="set-rate-err" className="field-error">{fieldErrors['set-rate']}</p>}
-          </div>
-          <div className="field">
-            <label htmlFor="set-listen">HTTP listen address (restart required)</label>
-            <input
-              id="set-listen"
-              type="text"
-              className="mono"
-              value={data.listen}
-              aria-invalid={Boolean(fieldErrors['set-listen']) || undefined}
-              aria-describedby={fieldErrors['set-listen'] ? 'set-listen-err' : 'set-listen-help'}
-              onChange={(e) => setData({ ...data, listen: e.target.value })}
-            />
-            {fieldErrors['set-listen'] ? (
-              <p id="set-listen-err" className="field-error">{fieldErrors['set-listen']}</p>
-            ) : (
-              <span id="set-listen-help" className="field-help">Default loopback 127.0.0.1:8080. Separate several addresses with commas, such as 127.0.0.1:8080,172.17.0.1:8080 for Docker containers on this host. Restart to apply.</span>
-            )}
-          </div>
-        </div>
+            <div className="field">
+              <label htmlFor="set-statedir">State directory (read-only)</label>
+              <input id="set-statedir" type="text" readOnly className="mono" value={data.state_dir} />
+            </div>
 
-        <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={data.precheck}
-            onChange={(e) => setData({ ...data, precheck: e.target.checked })}
-          />
-          <span>Enable pipelined STAT pre-check before downloading articles</span>
-        </label>
+            <div className="field">
+              <label htmlFor="set-dlroot">Download root (bound, read-only)</label>
+              <input id="set-dlroot" type="text" readOnly className="mono" value={data.download_root || 'Not bound'} />
+            </div>
 
-        <div className="grid-3">
-          <div className="field">
-            <label htmlFor="set-cap">Repeat-failure cap (0 = disabled)</label>
-            <input
-              id="set-cap"
-              type="number"
-              min={0}
-              max={100}
-              value={data.failure_cap}
-              aria-invalid={Boolean(fieldErrors['set-cap']) || undefined}
-              aria-describedby={fieldErrors['set-cap'] ? 'set-cap-err' : undefined}
-              onChange={(e) => setData({ ...data, failure_cap: parseInt(e.target.value, 10) || 0 })}
-            />
-            {fieldErrors['set-cap'] && <p id="set-cap-err" className="field-error">{fieldErrors['set-cap']}</p>}
-          </div>
-          <div className="field">
-            <label htmlFor="set-win">Failure cap window (hours)</label>
-            <input
-              id="set-win"
-              type="number"
-              min={1}
-              max={720}
-              value={data.failure_window_hours}
-              aria-invalid={Boolean(fieldErrors['set-win']) || undefined}
-              aria-describedby={fieldErrors['set-win'] ? 'set-win-err' : undefined}
-              onChange={(e) => setData({ ...data, failure_window_hours: parseInt(e.target.value, 10) || 0 })}
-            />
-            {fieldErrors['set-win'] && <p id="set-win-err" className="field-error">{fieldErrors['set-win']}</p>}
-          </div>
-          <div className="field">
-            <label htmlFor="set-nzbret">NZB blob retry retention (days, 0 = keep)</label>
-            <input
-              id="set-nzbret"
-              type="number"
-              min={0}
-              max={3650}
-              value={data.nzb_retention_days}
-              aria-invalid={Boolean(fieldErrors['set-nzbret']) || undefined}
-              aria-describedby={fieldErrors['set-nzbret'] ? 'set-nzbret-err' : undefined}
-              onChange={(e) => setData({ ...data, nzb_retention_days: parseInt(e.target.value, 10) || 0 })}
-            />
-            {fieldErrors['set-nzbret'] && <p id="set-nzbret-err" className="field-error">{fieldErrors['set-nzbret']}</p>}
-          </div>
-        </div>
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="set-floor">Safety floor (GiB)</label>
+                <input
+                  id="set-floor"
+                  type="number"
+                  step="0.25"
+                  min="0.01"
+                  value={floorGiB}
+                  aria-invalid={Boolean(fieldErrors['set-floor']) || undefined}
+                  aria-describedby={fieldErrors['set-floor'] ? 'set-floor-err' : 'set-floor-help'}
+                  onChange={(e) => setFloorGiB(e.target.value)}
+                />
+                {fieldErrors['set-floor'] ? (
+                  <p id="set-floor-err" className="field-error">{fieldErrors['set-floor']}</p>
+                ) : (
+                  <span id="set-floor-help" className="field-help">Pauses new leases before crossing floor.</span>
+                )}
+              </div>
 
-        <div className="grid-2">
-          <div className="field">
-            <label htmlFor="set-watch">Watch folder path (optional)</label>
-            <input
-              id="set-watch"
-              type="text"
-              className="mono"
-              placeholder="/srv/nzbduck/watch"
-              value={data.watch_dir}
-              aria-describedby="set-watch-help"
-              onChange={(e) => setData({ ...data, watch_dir: e.target.value })}
-            />
-            <span id="set-watch-help" className="field-help">
-              Only removes .nzb files after committing into SQLite. Must not overlap NZBduck state, download, or category roots.
-            </span>
-          </div>
-          <div className="field">
-            <label htmlFor="set-watchcat">Watch folder default category</label>
-            <input
-              id="set-watchcat"
-              type="text"
-              placeholder="default"
-              value={data.watch_category}
-              onChange={(e) => setData({ ...data, watch_category: e.target.value })}
-            />
-          </div>
-        </div>
+              <div className="field">
+                <label htmlFor="set-rate">Speed limit (MiB/s, 0 = max)</label>
+                <input
+                  id="set-rate"
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  value={rateMBs}
+                  aria-invalid={Boolean(fieldErrors['set-rate']) || undefined}
+                  aria-describedby={fieldErrors['set-rate'] ? 'set-rate-err' : undefined}
+                  onChange={(e) => setRateMBs(e.target.value)}
+                />
+                {fieldErrors['set-rate'] && <p id="set-rate-err" className="field-error">{fieldErrors['set-rate']}</p>}
+              </div>
+            </div>
 
-        <div className="field">
-          <label htmlFor="set-allowpriv">Allowed private URL destinations for addurl (one IP, CIDR, or host per line)</label>
-          <textarea
-            id="set-allowpriv"
-            className="mono"
-            placeholder={'127.0.0.1\n192.168.1.0/24\nprowlarr.local'}
-            value={allowPriv}
-            aria-describedby="set-allowpriv-help"
-            onChange={(e) => setAllowPriv(e.target.value)}
-          />
-          <span id="set-allowpriv-help" className="field-help">
-            Private, loopback, and link-local destinations are blocked by default to prevent SSRF.
-          </span>
-        </div>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={data.precheck}
+                onChange={(e) => setData({ ...data, precheck: e.target.checked })}
+              />
+              <span>Enable pipelined STAT article pre-check before downloading</span>
+            </label>
 
-        <fieldset className="field-group">
-          <legend>Change Web UI Password (Optional)</legend>
-          <div className="grid-2">
+            <div className="alert alert-info">
+              <IconInfo size={15} />
+              <span>
+                <strong>RAM Staging:</strong> Archived downloads that fit in memory automatically stage temporary volumes in private <span className="mono">/dev/shm</span> tmpfs (<span className="mono">ram_cache_bytes</span> in <span className="mono">config.toml</span>) to minimize SSD write amplification.
+              </span>
+            </div>
+          </section>
+
+          {/* Section 2: Network & URL Allowlist */}
+          <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="card-header" style={{ marginBottom: 0 }}>
+              <div>
+                <h2 className="card-title"><IconGlobe size={16} /> Network &amp; Listener</h2>
+                <p className="card-subtitle">HTTP bindings and SSRF protection for URL fetches.</p>
+              </div>
+            </div>
+
+            <div className="field">
+              <label htmlFor="set-listen">HTTP listen address (restart required)</label>
+              <input
+                id="set-listen"
+                type="text"
+                className="mono"
+                value={data.listen}
+                aria-invalid={Boolean(fieldErrors['set-listen']) || undefined}
+                aria-describedby={fieldErrors['set-listen'] ? 'set-listen-err' : 'set-listen-help'}
+                onChange={(e) => setData({ ...data, listen: e.target.value })}
+              />
+              {fieldErrors['set-listen'] ? (
+                <p id="set-listen-err" className="field-error">{fieldErrors['set-listen']}</p>
+              ) : (
+                <span id="set-listen-help" className="field-help">
+                  Default loopback <span className="mono">127.0.0.1:8080</span>. Comma-separate multiple addresses (e.g. <span className="mono">127.0.0.1:8080,172.17.0.1:8080</span> for local containers).
+                </span>
+              )}
+            </div>
+
+            <div className="field">
+              <label htmlFor="set-allowpriv">Allowed private URL destinations for addurl</label>
+              <textarea
+                id="set-allowpriv"
+                className="mono"
+                placeholder={'127.0.0.1\n192.168.1.0/24\nprowlarr.local'}
+                value={allowPriv}
+                aria-describedby="set-allowpriv-help"
+                onChange={(e) => setAllowPriv(e.target.value)}
+              />
+              <span id="set-allowpriv-help" className="field-help">
+                One IP, CIDR, or host per line. Private, loopback, and link-local destinations are blocked by default to prevent SSRF.
+              </span>
+            </div>
+          </section>
+
+          {/* Section 3: Automation & Watch Folder */}
+          <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="card-header" style={{ marginBottom: 0 }}>
+              <div>
+                <h2 className="card-title"><IconFolder size={16} /> Automation &amp; Watch Folder</h2>
+                <p className="card-subtitle">Automatic NZB ingestion, retry blobs, and repeat-failure protection.</p>
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="set-watch">Watch folder path (optional)</label>
+                <input
+                  id="set-watch"
+                  type="text"
+                  className="mono"
+                  placeholder="/srv/nzbduck/watch"
+                  value={data.watch_dir}
+                  aria-describedby="set-watch-help"
+                  onChange={(e) => setData({ ...data, watch_dir: e.target.value })}
+                />
+                <span id="set-watch-help" className="field-help">
+                  Removes <span className="mono">.nzb</span> files only after SQLite commit. Must not overlap bound roots.
+                </span>
+              </div>
+              <div className="field">
+                <label htmlFor="set-watchcat">Watch default category</label>
+                <input
+                  id="set-watchcat"
+                  type="text"
+                  placeholder="default"
+                  value={data.watch_category}
+                  onChange={(e) => setData({ ...data, watch_category: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div className="grid-3">
+              <div className="field">
+                <label htmlFor="set-cap">Repeat-failure cap</label>
+                <input
+                  id="set-cap"
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={data.failure_cap}
+                  aria-invalid={Boolean(fieldErrors['set-cap']) || undefined}
+                  aria-describedby={fieldErrors['set-cap'] ? 'set-cap-err' : undefined}
+                  onChange={(e) => setData({ ...data, failure_cap: parseInt(e.target.value, 10) || 0 })}
+                />
+                {fieldErrors['set-cap'] && <p id="set-cap-err" className="field-error">{fieldErrors['set-cap']}</p>}
+              </div>
+              <div className="field">
+                <label htmlFor="set-win">Cap window (hours)</label>
+                <input
+                  id="set-win"
+                  type="number"
+                  min={1}
+                  max={720}
+                  value={data.failure_window_hours}
+                  aria-invalid={Boolean(fieldErrors['set-win']) || undefined}
+                  aria-describedby={fieldErrors['set-win'] ? 'set-win-err' : undefined}
+                  onChange={(e) => setData({ ...data, failure_window_hours: parseInt(e.target.value, 10) || 0 })}
+                />
+                {fieldErrors['set-win'] && <p id="set-win-err" className="field-error">{fieldErrors['set-win']}</p>}
+              </div>
+              <div className="field">
+                <label htmlFor="set-nzbret">NZB retention (days)</label>
+                <input
+                  id="set-nzbret"
+                  type="number"
+                  min={0}
+                  max={3650}
+                  value={data.nzb_retention_days}
+                  aria-invalid={Boolean(fieldErrors['set-nzbret']) || undefined}
+                  aria-describedby={fieldErrors['set-nzbret'] ? 'set-nzbret-err' : undefined}
+                  onChange={(e) => setData({ ...data, nzb_retention_days: parseInt(e.target.value, 10) || 0 })}
+                />
+                {fieldErrors['set-nzbret'] && <p id="set-nzbret-err" className="field-error">{fieldErrors['set-nzbret']}</p>}
+              </div>
+            </div>
+          </section>
+
+          {/* Section 4: Security & Admin Password */}
+          <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="card-header" style={{ marginBottom: 0 }}>
+              <div>
+                <h2 className="card-title"><IconLock size={16} /> Security &amp; Password</h2>
+                <p className="card-subtitle">Rotate the Web UI admin password for <strong className="mono">{data.auth_username}</strong>.</p>
+              </div>
+            </div>
+
             <div className="field">
               <label htmlFor="set-curpw">Current password</label>
               <div className="input-group">
@@ -429,6 +495,7 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
               </div>
               {fieldErrors['set-curpw'] && <p id="set-curpw-err" className="field-error">{fieldErrors['set-curpw']}</p>}
             </div>
+
             <div className="field">
               <label htmlFor="set-newpw">New password (min 8 characters)</label>
               <div className="input-group">
@@ -452,15 +519,20 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
               </div>
               {fieldErrors['set-newpw'] && <p id="set-newpw-err" className="field-error">{fieldErrors['set-newpw']}</p>}
             </div>
-          </div>
-          <span className="field-help">
-            Changing your password invalidates all other browser sessions immediately while keeping this session signed in.
-          </span>
-        </fieldset>
 
-        <div className="btn-row" style={{ justifyContent: 'flex-end' }}>
+            <span className="field-help">
+              Changing your password invalidates all other browser sessions immediately while keeping this session signed in.
+            </span>
+          </section>
+        </div>
+
+        {/* Sticky Save Bar */}
+        <div className="settings-save-bar">
+          <span className="field-help">
+            Changes write atomically to <span className="mono">config.toml</span> and live-reload.
+          </span>
           <button type="submit" className="btn btn-primary" disabled={saving}>
-            {saving ? 'Saving...' : 'Save Settings'}
+            <IconCheck size={15} /> {saving ? 'Saving...' : 'Save Settings'}
           </button>
         </div>
       </form>
@@ -526,7 +598,7 @@ export const APIKeysView: React.FC<NotifyProps> = ({ onNotify }) => {
         <div>
           <h1 className="page-title">API Keys</h1>
           <p className="page-desc">
-            Authenticate Sonarr, Radarr, Prowlarr, nzb360, LunaSea, and browser add-ons with scoped SABnzbd-compatible keys.
+            Connect Sonarr, Radarr, Prowlarr, Wizarrd, nzb360, LunaSea, and browser add-ons with scoped SABnzbd-compatible keys.
           </p>
         </div>
         <button
@@ -535,77 +607,108 @@ export const APIKeysView: React.FC<NotifyProps> = ({ onNotify }) => {
           aria-pressed={reveal}
           onClick={() => setReveal((v) => !v)}
         >
-          {reveal ? 'Hide Keys' : 'Show Keys'}
+          {reveal ? <><IconEyeOff size={14} /> Hide Keys</> : <><IconEye size={14} /> Show Keys</>}
         </button>
       </div>
 
       {keys ? (
-        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div className="field">
-            <label htmlFor="key-api">Full API Key (Sonarr, Radarr, Prowlarr, nzb360, LunaSea)</label>
-            <div className="input-group">
-              <input
-                id="key-api"
-                type={reveal ? 'text' : 'password'}
-                readOnly
-                className="mono"
-                value={keys.api_key}
-              />
+        <div className="grid-2">
+          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div className="card-header" style={{ marginBottom: 0 }}>
+              <div>
+                <h2 className="card-title"><IconKey size={16} /> Full API Key</h2>
+                <p className="card-subtitle">For Sonarr, Radarr, Prowlarr, Wizarrd, nzb360 &amp; LunaSea</p>
+              </div>
+              <span className="badge badge-sky">Full Access</span>
+            </div>
+            <div className="field">
+              <label htmlFor="key-api" className="sr-only">Full API Key</label>
+              <div className="input-group">
+                <input
+                  id="key-api"
+                  type={reveal ? 'text' : 'password'}
+                  readOnly
+                  className="mono"
+                  value={keys.api_key}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => copyText('api', keys.api_key, 'Full API Key')}
+                >
+                  {copiedId === 'api' ? <><IconCheck size={14} /> Copied</> : <><IconCopy size={14} /> Copy</>}
+                </button>
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <span className="field-help">Grants full queue, history, category, and status control.</span>
               <button
                 type="button"
-                className="btn"
-                onClick={() => copyText('api', keys.api_key, 'Full API Key')}
-              >
-                {copiedId === 'api' ? <><IconCheck /> Copied</> : <><IconCopy /> Copy</>}
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger"
+                className="btn btn-sm btn-danger"
                 onClick={() => setConfirmRegen('api')}
               >
-                <IconRefresh /> Regenerate
+                <IconRefresh size={13} /> Regenerate
               </button>
             </div>
-            <span className="field-help">Grants full queue, history, category, and status control via SAB and native APIs.</span>
           </div>
 
-          <div className="field">
-            <label htmlFor="key-nzb">Add-Only NZB Key (restricted to addfile and addurl only)</label>
-            <div className="input-group">
-              <input
-                id="key-nzb"
-                type={reveal ? 'text' : 'password'}
-                readOnly
-                className="mono"
-                value={keys.nzb_key}
-              />
+          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div className="card-header" style={{ marginBottom: 0 }}>
+              <div>
+                <h2 className="card-title"><IconShield size={16} /> Add-Only NZB Key</h2>
+                <p className="card-subtitle">Restricted to <span className="mono">addfile</span> and <span className="mono">addurl</span> only</p>
+              </div>
+              <span className="badge badge-green">Scoped</span>
+            </div>
+            <div className="field">
+              <label htmlFor="key-nzb" className="sr-only">Add-Only NZB Key</label>
+              <div className="input-group">
+                <input
+                  id="key-nzb"
+                  type={reveal ? 'text' : 'password'}
+                  readOnly
+                  className="mono"
+                  value={keys.nzb_key}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => copyText('nzb', keys.nzb_key, 'Add-Only NZB Key')}
+                >
+                  {copiedId === 'nzb' ? <><IconCheck size={14} /> Copied</> : <><IconCopy size={14} /> Copy</>}
+                </button>
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <span className="field-help">Safe for browser add-ons; cannot read history or delete files.</span>
               <button
                 type="button"
-                className="btn"
-                onClick={() => copyText('nzb', keys.nzb_key, 'Add-Only NZB Key')}
-              >
-                {copiedId === 'nzb' ? <><IconCheck /> Copied</> : <><IconCopy /> Copy</>}
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger"
+                className="btn btn-sm btn-danger"
                 onClick={() => setConfirmRegen('nzb')}
               >
-                <IconRefresh /> Regenerate
+                <IconRefresh size={13} /> Regenerate
               </button>
             </div>
-            <span className="field-help">Safe for browser extensions and bookmarklets; cannot read history, delete files, or modify settings.</span>
           </div>
         </div>
       ) : (
         <div className="card empty-state" role="status">Loading API keys...</div>
       )}
 
-      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <h2 className="card-title">SABnzbd-Compatible Endpoints</h2>
+      {/* Arr & Mobile Client Endpoint Cheat Sheet */}
+      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div className="card-header" style={{ marginBottom: 0 }}>
+          <div>
+            <h2 className="card-title"><IconGlobe size={16} /> SABnzbd-Compatible Endpoints</h2>
+            <p className="card-subtitle">
+              Select <strong>SABnzbd</strong> as the download client in Sonarr, Radarr, Prowlarr, or nzb360 and paste the Full API Key above.
+            </p>
+          </div>
+        </div>
+
         <div className="grid-2">
           <div className="field">
-            <label htmlFor="ep-api">Primary API URL</label>
+            <label htmlFor="ep-api">Primary API URL (<span className="mono">/api</span>)</label>
             <div className="input-group">
               <input id="ep-api" type="text" readOnly className="mono" value={sabEndpoint} />
               <button
@@ -613,12 +716,12 @@ export const APIKeysView: React.FC<NotifyProps> = ({ onNotify }) => {
                 className="btn btn-sm"
                 onClick={() => copyText('ep-api', sabEndpoint, 'Primary API URL')}
               >
-                {copiedId === 'ep-api' ? <><IconCheck /> Copied</> : <><IconCopy /> Copy</>}
+                {copiedId === 'ep-api' ? <><IconCheck size={13} /> Copied</> : <><IconCopy size={13} /> Copy</>}
               </button>
             </div>
           </div>
           <div className="field">
-            <label htmlFor="ep-sab">Alias API URL (/sabnzbd/api)</label>
+            <label htmlFor="ep-sab">Alias API URL (<span className="mono">/sabnzbd/api</span>)</label>
             <div className="input-group">
               <input id="ep-sab" type="text" readOnly className="mono" value={sabCompatEndpoint} />
               <button
@@ -626,7 +729,7 @@ export const APIKeysView: React.FC<NotifyProps> = ({ onNotify }) => {
                 className="btn btn-sm"
                 onClick={() => copyText('ep-sab', sabCompatEndpoint, 'Alias API URL')}
               >
-                {copiedId === 'ep-sab' ? <><IconCheck /> Copied</> : <><IconCopy /> Copy</>}
+                {copiedId === 'ep-sab' ? <><IconCheck size={13} /> Copied</> : <><IconCopy size={13} /> Copy</>}
               </button>
             </div>
           </div>
@@ -653,13 +756,14 @@ export const APIKeysView: React.FC<NotifyProps> = ({ onNotify }) => {
 
 export const LogsView: React.FC<NotifyProps> = ({ onNotify }) => {
   const [entries, setEntries] = useState<LogEntry[]>([]);
-  const [level, setLevel] = useState('');
+  const [filterChip, setFilterChip] = useState<'ALL' | 'ERROR' | 'WARNING' | 'JOBS'>('ALL');
   const [search, setSearch] = useState('');
   const [paused, setPaused] = useState(false);
 
   const load = async () => {
     try {
-      const q = level ? `?level=${encodeURIComponent(level)}&limit=300` : '?limit=300';
+      const apiLevel = filterChip === 'ERROR' || filterChip === 'WARNING' ? filterChip : '';
+      const q = apiLevel ? `?level=${encodeURIComponent(apiLevel)}&limit=300` : '?limit=300';
       const res = await apiFetch<{ entries: LogEntry[] }>('/api/v1/logs' + q);
       setEntries(res.entries || []);
     } catch (err) {
@@ -674,10 +778,52 @@ export const LogsView: React.FC<NotifyProps> = ({ onNotify }) => {
       if (!document.hidden) load();
     }, 4000);
     return () => window.clearInterval(id);
-  }, [level, paused]);
+  }, [filterChip, paused]);
 
-  const filtered = entries.filter((e) => !search.trim() || e.message.toLowerCase().includes(search.toLowerCase()));
-  const hasFilters = Boolean(level || search.trim());
+  const filtered = useMemo(
+    () =>
+      entries.filter((e) => {
+        if (filterChip === 'JOBS' && !/\b(job|attempt|publish|extract|par2|download|queue|claim)\b/i.test(e.message)) {
+          return false;
+        }
+        if (search.trim() && !e.message.toLowerCase().includes(search.toLowerCase())) {
+          return false;
+        }
+        return true;
+      }),
+    [entries, filterChip, search],
+  );
+
+  const formatLogText = () =>
+    filtered.map((e) => `[${formatTimestamp(e.time)}] [${e.level}] ${e.message}`).join('\n');
+
+  const copyLogs = async () => {
+    try {
+      await navigator.clipboard?.writeText(formatLogText());
+      onNotify(`Copied ${filtered.length} log line(s)`);
+    } catch {
+      onNotify('Could not access clipboard', true);
+    }
+  };
+
+  const downloadLogs = () => {
+    const blob = new Blob([formatLogText() + '\n'], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `nzbduck-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.log`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const hasFilters = filterChip !== 'ALL' || Boolean(search.trim());
+
+  const chips: Array<{ id: 'ALL' | 'ERROR' | 'WARNING' | 'JOBS'; label: string }> = [
+    { id: 'ALL', label: 'All' },
+    { id: 'ERROR', label: 'Errors' },
+    { id: 'WARNING', label: 'Warnings' },
+    { id: 'JOBS', label: 'Jobs' },
+  ];
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -685,68 +831,80 @@ export const LogsView: React.FC<NotifyProps> = ({ onNotify }) => {
         <div>
           <h1 className="page-title">Logs</h1>
           <p className="page-desc">
-            Recent daemon and worker activity (API keys, Usenet passwords, and archive passwords scrubbed).
+            Live daemon &amp; worker stream (API keys, Usenet passwords, and archive passwords scrubbed).
           </p>
         </div>
         <div className="btn-row">
-          <label htmlFor="logs-search" className="sr-only">Filter log messages</label>
-          <input
-            id="logs-search"
-            type="text"
-            placeholder="Filter logs..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          <label htmlFor="logs-level" className="sr-only">Log level</label>
-          <select id="logs-level" value={level} onChange={(e) => setLevel(e.target.value)}>
-            <option value="">All levels</option>
-            <option value="INFO">Info</option>
-            <option value="WARNING">Warning</option>
-            <option value="ERROR">Error</option>
-          </select>
-          {hasFilters && (
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                setSearch('');
-                setLevel('');
-              }}
-            >
-              Clear Filters
-            </button>
-          )}
           <button
             type="button"
             className="btn btn-sm"
             aria-pressed={paused}
             onClick={() => setPaused((p) => !p)}
           >
-            {paused ? <><IconPlay /> Resume Stream</> : <><IconPause /> Pause Stream</>}
+            <span className={`live-dot ${paused ? 'paused' : ''}`} aria-hidden="true" />
+            {paused ? <><IconPlay size={13} /> Resume Stream</> : <><IconPause size={13} /> Live Tail</>}
           </button>
           <button type="button" className="btn btn-sm" onClick={load}>
-            <IconRefresh /> Refresh
+            <IconRefresh size={13} /> Refresh
+          </button>
+          <button type="button" className="btn btn-sm" disabled={filtered.length === 0} onClick={copyLogs}>
+            <IconCopy size={13} /> Copy
+          </button>
+          <button type="button" className="btn btn-sm" disabled={filtered.length === 0} onClick={downloadLogs}>
+            <IconDownload size={13} /> Download
           </button>
         </div>
       </div>
 
-      <div className="card">
-        <div className="card-header">
-          <span className="field-help tabular" role="status">
-            Showing {filtered.length} of {entries.length} log entries
-            {paused ? ' · Live refresh paused' : ' · Auto-refreshing every 4s'}
+      <div className="controls-bar">
+        <div className="m3-seg" role="group" aria-label="Filter log level">
+          {chips.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              className={`m3-seg-btn ${filterChip === c.id ? 'active' : ''}`}
+              aria-pressed={filterChip === c.id}
+              onClick={() => setFilterChip(c.id)}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="search-box">
+          <IconSearch size={15} />
+          <label htmlFor="logs-search" className="sr-only">Filter log messages</label>
+          <input
+            id="logs-search"
+            type="search"
+            placeholder="Filter log stream..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+      </div>
+
+      <div className="log-terminal">
+        <div className="log-terminal-bar" role="status">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <IconTerminal size={13} />
+            <span>nzbduckd.log</span>
+          </span>
+          <span className="tabular">
+            {filtered.length} / {entries.length} lines · {paused ? 'paused' : 'live (4s)'}
           </span>
         </div>
+
         {filtered.length === 0 ? (
-          <div className="empty-state">
-            <div>{hasFilters ? 'No log entries match the active filters.' : 'No log entries yet.'}</div>
+          <div className="empty-state" style={{ color: '#909cae' }}>
+            <div>{hasFilters ? 'No log entries match the active filters.' : 'No log entries recorded yet.'}</div>
             {hasFilters && (
               <button
                 type="button"
                 className="btn btn-sm"
                 onClick={() => {
                   setSearch('');
-                  setLevel('');
+                  setFilterChip('ALL');
                 }}
               >
                 Clear Filters
@@ -754,38 +912,14 @@ export const LogsView: React.FC<NotifyProps> = ({ onNotify }) => {
             )}
           </div>
         ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">Time</th>
-                  <th scope="col">Level</th>
-                  <th scope="col">Message</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((e, i) => (
-                  <tr key={`${e.time}-${i}`}>
-                    <td className="tabular mono" style={{ whiteSpace: 'nowrap' }}>{formatTimestamp(e.time)}</td>
-                    <td>
-                      <span
-                        className={
-                          e.level === 'ERROR'
-                            ? 'badge badge-rose'
-                            : e.level === 'WARNING'
-                              ? 'badge badge-amber'
-                              : 'badge badge-muted'
-                        }
-                      >
-                        {e.level === 'ERROR' || e.level === 'WARNING' ? <IconAlert size={13} /> : null}
-                        {e.level}
-                      </span>
-                    </td>
-                    <td className="mono">{e.message}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="log-stream" role="log" aria-label="Daemon log entries">
+            {filtered.map((e, i) => (
+              <div key={`${e.time}-${i}`} className={`log-line ${e.level}`}>
+                <span className="log-time tabular">{formatTimestamp(e.time)}</span>
+                <span className={`log-lvl ${e.level}`}>{e.level}</span>
+                <span className="log-msg">{e.message}</span>
+              </div>
+            ))}
           </div>
         )}
       </div>
@@ -854,7 +988,9 @@ export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }>
           import_nzb_key: importNzbKey,
         }),
       });
-      onNotify(`Imported settings from ${filename}${res.skipped ? `. Skipped ${res.skipped} server(s) already configured` : ''}`);
+      onNotify(
+        `Imported settings from ${filename}${res.skipped ? `. Skipped ${res.skipped} server(s) already configured` : ''}`,
+      );
       reset();
       onApplied();
     } catch (err) {
@@ -876,54 +1012,99 @@ export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }>
         <div>
           <h1 className="page-title">Import settings</h1>
           <p className="page-desc">
-            Preview providers and categories from SABnzbd or NZBGet. Test the connections before saving.
+            Migrate servers, categories, and optional API keys from SABnzbd or NZBGet with live connection probing before saving.
           </p>
         </div>
       </div>
 
+      {/* 3-Step Visual Progress Header */}
+      <ol className="stepper" aria-label="Import workflow steps">
+        <li className={`step-pill ${!preview ? 'active' : 'done'}`}>
+          {preview && <IconCheck size={13} />}
+          <span>1. Upload or Paste</span>
+        </li>
+        <li className={`step-pill ${preview ? 'active' : ''}`}>
+          <span>2. Preview &amp; Probe</span>
+        </li>
+        <li className="step-pill">
+          <span>3. Apply to Config</span>
+        </li>
+      </ol>
+
       <div className="alert alert-info">
-        <IconAlert />
+        <IconInfo />
         <span>
-          Existing paths stay unchanged. Bind each new category to an empty folder under Categories.
+          Existing filesystem roots stay untouched. After importing, bind each new category to an empty directory under Categories.
         </span>
       </div>
 
       <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         {preview ? (
-          <div className="btn-row">
-            <strong>{file?.name || filename}</strong>
-            <button type="button" className="btn" disabled={busy} onClick={reset}>Choose another file</button>
+          <div className="btn-row" style={{ justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span className="badge badge-green"><IconCheck size={12} /> Parsed</span>
+              <strong className="mono">{file?.name || filename}</strong>
+            </div>
+            <button type="button" className="btn btn-sm" disabled={busy} onClick={reset}>
+              Choose another file
+            </button>
           </div>
         ) : (
           <>
-            <div className="field">
-              <label htmlFor="import-source">Import from</label>
-              <select id="import-source" disabled={busy} value={source} onChange={e => {
-                reset();
-                setSource(e.target.value);
-              }}>
-                <option value="sab">SABnzbd (sabnzbd.ini)</option>
-                <option value="nzbget">NZBGet (nzbget.conf)</option>
-              </select>
-            </div>
-            <div className="field">
-              <label htmlFor="import-file">Upload {filename}</label>
-              <input key={source} id="import-file" type="file" accept=".ini,.conf,.txt" disabled={busy}
-                onChange={e => {
-                  const chosen = e.target.files?.[0] || null;
-                  setFile(chosen);
-                  setContent('');
-                }} />
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="import-source">Import from</label>
+                <select
+                  id="import-source"
+                  disabled={busy}
+                  value={source}
+                  onChange={(e) => {
+                    reset();
+                    setSource(e.target.value);
+                  }}
+                >
+                  <option value="sab">SABnzbd (sabnzbd.ini)</option>
+                  <option value="nzbget">NZBGet (nzbget.conf)</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="import-file">Upload {filename}</label>
+                <input
+                  key={source}
+                  id="import-file"
+                  type="file"
+                  accept=".ini,.conf,.txt"
+                  disabled={busy}
+                  onChange={(e) => {
+                    const chosen = e.target.files?.[0] || null;
+                    setFile(chosen);
+                    setContent('');
+                  }}
+                />
+              </div>
             </div>
             {!file && (
               <div className="field">
                 <label htmlFor="import-text">Or paste {filename} contents</label>
-                <textarea id="import-text" className="mono" disabled={busy} autoComplete="off" spellCheck={false}
-                  value={content} onChange={e => setContent(e.target.value)} />
+                <textarea
+                  id="import-text"
+                  className="mono"
+                  disabled={busy}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={`Paste ${filename} configuration here...`}
+                  value={content}
+                  onChange={(e) => setContent(e.target.value)}
+                />
               </div>
             )}
             <div>
-              <button type="button" className="btn btn-primary" disabled={(!file && !content.trim()) || busy} onClick={runPreview}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={(!file && !content.trim()) || busy}
+                onClick={runPreview}
+              >
                 {busy ? 'Parsing...' : 'Preview Import'}
               </button>
             </div>
@@ -947,10 +1128,13 @@ export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }>
               <div className="stat-label">Servers discovered</div>
               <div className="stat-value tabular">{(preview.servers || []).length}</div>
               {(preview.servers || []).length > 0 && (
-                <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+                <ul style={{ margin: '8px 0 0', paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
                   {(preview.servers || []).map((s, i) => (
                     <li key={i} className="field-help">
-                      <strong>{s.name}</strong> ({s.address}, {s.backup ? 'backup' : 'main'}, {s.connections} conn, {s.plaintext ? 'plaintext' : 'TLS'}{!s.enabled && ', disabled'})
+                      <strong style={{ color: 'var(--text-primary)' }}>{s.name}</strong>{' '}
+                      <span className="mono">({s.address})</span> · {s.backup ? 'backup' : 'main'} · {s.connections} conn ·{' '}
+                      {s.plaintext ? 'plaintext' : 'TLS'}
+                      {!s.enabled && ' · disabled'}
                     </li>
                   ))}
                 </ul>
@@ -960,10 +1144,11 @@ export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }>
               <div className="stat-label">Categories discovered</div>
               <div className="stat-value tabular">{(preview.categories || []).length}</div>
               {(preview.categories || []).length > 0 && (
-                <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+                <ul style={{ margin: '8px 0 0', paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
                   {(preview.categories || []).map((c) => (
                     <li key={c.name} className="field-help">
-                      <strong>{c.name}</strong>{c.priority !== undefined && ` (priority ${c.priority})`}
+                      <strong style={{ color: 'var(--text-primary)' }}>{c.name}</strong>
+                      {c.priority !== undefined && ` (priority ${c.priority})`}
                     </li>
                   ))}
                 </ul>
@@ -976,34 +1161,60 @@ export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }>
           <fieldset className="field-group" disabled={busy}>
             <legend>Select Sections to Apply</legend>
             <label className="checkbox-row">
-              <input type="checkbox" disabled={!preview.servers?.length} checked={importServers} onChange={(e) => setImportServers(e.target.checked)} />
+              <input
+                type="checkbox"
+                disabled={!preview.servers?.length}
+                checked={importServers}
+                onChange={(e) => setImportServers(e.target.checked)}
+              />
               <span>Import {(preview.servers || []).length} server(s)</span>
             </label>
             {importServers && (
-              <label className="checkbox-row" style={{ marginLeft: 24 }}>
-                <input type="checkbox" checked={replaceServers} onChange={(e) => setReplaceServers(e.target.checked)} />
+              <label className="checkbox-row" style={{ marginLeft: 26 }}>
+                <input
+                  type="checkbox"
+                  checked={replaceServers}
+                  onChange={(e) => setReplaceServers(e.target.checked)}
+                />
                 <span>Replace existing servers instead of appending</span>
               </label>
             )}
             <label className="checkbox-row">
-              <input type="checkbox" disabled={!preview.categories?.length} checked={importCategories} onChange={(e) => setImportCategories(e.target.checked)} />
+              <input
+                type="checkbox"
+                disabled={!preview.categories?.length}
+                checked={importCategories}
+                onChange={(e) => setImportCategories(e.target.checked)}
+              />
               <span>Import {(preview.categories || []).length} category policy entries (bind empty directories separately)</span>
             </label>
             {(preview.precheck !== undefined || !!preview.rate_limit_bytes) && (
               <label className="checkbox-row">
-                <input type="checkbox" checked={importMisc} onChange={(e) => setImportMisc(e.target.checked)} />
+                <input
+                  type="checkbox"
+                  checked={importMisc}
+                  onChange={(e) => setImportMisc(e.target.checked)}
+                />
                 <span>Import pre-check and speed limit preferences</span>
               </label>
             )}
             {preview.has_api_key && (
               <label className="checkbox-row">
-                <input type="checkbox" checked={importApiKey} onChange={(e) => setImportApiKey(e.target.checked)} />
+                <input
+                  type="checkbox"
+                  checked={importApiKey}
+                  onChange={(e) => setImportApiKey(e.target.checked)}
+                />
                 <span>Adopt SAB Full API Key (lets Sonarr/Radarr switch by changing only the port)</span>
               </label>
             )}
             {preview.has_nzb_key && (
               <label className="checkbox-row">
-                <input type="checkbox" checked={importNzbKey} onChange={(e) => setImportNzbKey(e.target.checked)} />
+                <input
+                  type="checkbox"
+                  checked={importNzbKey}
+                  onChange={(e) => setImportNzbKey(e.target.checked)}
+                />
                 <span>Adopt SAB Add-Only NZB Key</span>
               </label>
             )}
@@ -1019,7 +1230,7 @@ export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }>
                 else executeApply();
               }}
             >
-              <IconCheck /> {busy ? 'Applying...' : 'Apply Import'}
+              <IconCheck size={15} /> {busy ? 'Applying...' : 'Apply Import'}
             </button>
           </div>
         </div>

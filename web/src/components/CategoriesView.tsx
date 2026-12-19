@@ -1,6 +1,18 @@
 import React, { useRef, useState } from 'react';
 import { apiFetch, CategoryPolicy, CategoryView, formatBytes } from '../api';
-import { IconAlert, IconCheck, IconPlus, IconTrash } from '../icons';
+import {
+  IconAlert,
+  IconArrowRight,
+  IconCheck,
+  IconDisk,
+  IconFilm,
+  IconFolder,
+  IconHeadphones,
+  IconLayers,
+  IconPlus,
+  IconSliders,
+  IconTrash,
+} from '../icons';
 import { ConfirmDialog, ErrorSummary, FormFieldError, Modal } from './Modal';
 
 interface Props {
@@ -37,6 +49,17 @@ const defaultPolicy = (): CategoryPolicy => ({
 });
 
 const CATEGORY_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function mountShortName(p?: string): string {
+  if (!p) return 'Main';
+  const parts = p.split('/').filter(Boolean);
+  if (parts[0] === 'mnt' && parts[1]) return parts[1];
+  if (parts[0] === 'media' && parts[2]) return parts[2];
+  if (parts[0] === 'media' && parts[1]) return parts[1];
+  if (parts[0] === 'Volumes' && parts[1]) return parts[1];
+  if (parts.length >= 2) return `/${parts[0]}/${parts[1]}`;
+  return parts[0] ? `/${parts[0]}` : 'Local';
+}
 
 export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotify }) => {
   const [editCat, setEditCat] = useState<{ name: string; policy: CategoryPolicy; isNew: boolean } | null>(null);
@@ -215,7 +238,7 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
         <div>
           <h1 className="page-title">Categories &amp; Storage Roots</h1>
           <p className="page-desc">
-            Create any category name you want. Each category picks where it stores files, which file types it allows, and whether an importer watches it or NZBduck moves finished folders into a library.
+            Create any category name you want. Each category controls where files unpack, which file types pass verification, and whether an importer watches completion or NZBduck moves releases straight into a library.
           </p>
         </div>
         <button
@@ -223,7 +246,7 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
           className="btn btn-primary"
           onClick={() => openEditModal('', defaultPolicy(), true)}
         >
-          <IconPlus /> New Category
+          <IconPlus size={15} /> New Category
         </button>
       </div>
 
@@ -231,23 +254,32 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
         {categories.map((c) => {
           const canDelete = c.name !== 'default' && !c.bound;
           const content = resolveContent(c.policy);
+          const workLabel = c.work_path
+            ? `Work (${mountShortName(c.work_path)})`
+            : 'Work (Main)';
+          const completeLabel = c.path
+            ? `Complete (${mountShortName(c.path)})`
+            : 'Complete (Unbound)';
+
           return (
-            <div key={c.name} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <article key={c.name} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div className="card-header" style={{ marginBottom: 0 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                  <IconFolder size={17} />
                   <h2 className="card-title">{c.name}</h2>
                   {c.bound ? (
                     <span className={c.online ? 'badge badge-green' : 'badge badge-rose'}>
                       {c.online ? (
-                        <><IconCheck size={13} /> Bound · Online</>
+                        <><IconCheck size={12} /> Online</>
                       ) : (
-                        <><IconAlert size={13} /> Bound · Offline</>
+                        <><IconAlert size={12} /> Offline</>
                       )}
                     </span>
                   ) : (
                     <span className="badge badge-muted">Unbound</span>
                   )}
                 </div>
+
                 <div className="btn-row">
                   {!c.bound && (
                     <button
@@ -265,7 +297,7 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                     aria-label={`Edit rules for ${c.name}`}
                     onClick={() => openEditModal(c.name, { ...c.policy }, false)}
                   >
-                    Edit Rules
+                    <IconSliders size={13} /> Edit Rules
                   </button>
                   {canDelete && (
                     <button
@@ -274,60 +306,112 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                       aria-label={`Delete unbound category ${c.name}`}
                       onClick={() => setDeleteCat(c.name)}
                     >
-                      <IconTrash /> Delete
+                      <IconTrash size={13} /> Delete
                     </button>
                   )}
                 </div>
               </div>
 
-              {c.path && (
-                <div className="field-help mono" style={{ overflowWrap: 'anywhere' }}>
-                  Output: {c.path}
-                  {c.stage_path ? <><br />Staging: {c.stage_path}</> : null}
-                  {c.work_path ? <><br />Work: {c.work_path}</> : null}
+              {/* Visual Routing Flow Diagram */}
+              <div className="routing-flow-box">
+                <div className="routing-hops">
+                  <span className={`routing-hop ${c.work_path ? 'work' : ''}`}>
+                    {workLabel}
+                  </span>
+                  <IconArrowRight size={13} />
+                  {c.stage_path && (
+                    <>
+                      <span className="routing-hop">Stage</span>
+                      <IconArrowRight size={13} />
+                    </>
+                  )}
+                  <span className={`routing-hop ${c.bound ? 'complete' : ''}`}>
+                    {completeLabel}
+                  </span>
+                  <IconArrowRight size={13} />
+                  <span className={`routing-hop ${c.policy.library ? 'library' : ''}`}>
+                    {c.policy.library ? 'Library Handoff' : 'Importer Watch'}
+                  </span>
                 </div>
-              )}
+
+                {(c.path || c.stage_path || c.work_path) && (
+                  <div className="routing-paths">
+                    {c.work_path && (
+                      <div className="routing-path-row">
+                        <span className="routing-path-label">Work</span>
+                        <span>{c.work_path}</span>
+                      </div>
+                    )}
+                    {c.stage_path && (
+                      <div className="routing-path-row">
+                        <span className="routing-path-label">Staging</span>
+                        <span>{c.stage_path}</span>
+                      </div>
+                    )}
+                    {c.path && (
+                      <div className="routing-path-row">
+                        <span className="routing-path-label">Output</span>
+                        <span>{c.path}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               {c.error && (
                 <div className="alert alert-error" role="alert">
                   <IconAlert />
                   <span>{c.error}</span>
                 </div>
               )}
-              <div className="field-help" style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+
+              {/* Policy Summary Chips */}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                 <span className="badge badge-muted">
                   Priority: {c.policy.priority > 0 ? 'High' : c.policy.priority < 0 ? 'Low' : 'Normal'}
                 </span>
                 {content === 'video' ? (
-                  <span className="badge badge-sky">Video only (rejects ISO/EXE)</span>
+                  <span className="badge badge-sky">
+                    <IconFilm size={12} /> Video only (rejects ISO/EXE)
+                  </span>
                 ) : content === 'audio' ? (
-                  <span className="badge badge-sky">Audio only (drops ISO/EXE)</span>
+                  <span className="badge badge-sky">
+                    <IconHeadphones size={12} /> Audio only (drops ISO/EXE)
+                  </span>
                 ) : (
                   <span className="badge badge-muted">Any files</span>
                 )}
-                {c.policy.detect_moves && <span className="badge badge-violet">Move claim detection</span>}
+                {c.policy.detect_moves && (
+                  <span className="badge badge-violet">Move claim detection</span>
+                )}
                 {c.policy.library && (
-                  <span className="badge badge-sky" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', borderRadius: 8 }}>
+                  <span className="badge badge-sky badge-wrap">
                     Moves to library {c.policy.library}
                   </span>
                 )}
-                <span className="badge badge-muted">
+                <span className="badge badge-muted tabular">
                   Warn &gt;= {c.policy.warn_days > 0 ? `${c.policy.warn_days}d` : c.policy.detect_moves ? '1h' : '7d'}
                 </span>
                 {c.policy.warn_bytes > 0 && (
-                  <span className="badge badge-muted">Warn &gt;= {formatBytes(c.policy.warn_bytes)}</span>
+                  <span className="badge badge-muted tabular">
+                    Warn &gt;= {formatBytes(c.policy.warn_bytes)}
+                  </span>
                 )}
-                <span className={c.policy.expire_days > 0 ? 'badge badge-amber' : 'badge badge-muted'}>
+                <span className={c.policy.expire_days > 0 ? 'badge badge-amber tabular' : 'badge badge-muted'}>
                   {c.policy.expire_days > 0 ? `Auto-expire ${c.policy.expire_days}d` : 'Expiry off'}
                 </span>
                 {c.policy.password_hold_hours > 0 && (
-                  <span className="badge badge-muted">Password hold {c.policy.password_hold_hours}h</span>
+                  <span className="badge badge-muted tabular">
+                    Password hold {c.policy.password_hold_hours}h
+                  </span>
                 )}
               </div>
-            </div>
+            </article>
           );
         })}
       </div>
 
+      {/* Create / Edit Category Modal */}
       <Modal
         open={editCat !== null}
         title={editCat?.isNew ? 'Create Category' : `Edit Category "${editCat?.name || ''}"`}
@@ -355,7 +439,9 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                 {editErrors['cat-name-input'] ? (
                   <p id="cat-name-err" className="field-error">{editErrors['cat-name-input']}</p>
                 ) : (
-                  <span id="cat-name-help" className="field-help">Any name (1–64 letters, digits, hyphens, or underscores).</span>
+                  <span id="cat-name-help" className="field-help">
+                    Any name (1–64 letters, digits, hyphens, or underscores).
+                  </span>
                 )}
               </div>
             )}
@@ -383,7 +469,10 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                   id="cat-prio"
                   value={String(editCat.policy.priority)}
                   onChange={(e) =>
-                    setEditCat({ ...editCat, policy: { ...editCat.policy, priority: parseInt(e.target.value, 10) } })
+                    setEditCat({
+                      ...editCat,
+                      policy: { ...editCat.policy, priority: parseInt(e.target.value, 10) },
+                    })
                   }
                 >
                   <option value="-1">Low (-1)</option>
@@ -398,11 +487,14 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
               <input
                 id="cat-library"
                 type="text"
+                className="mono"
                 placeholder="/mnt/AUDIOBOOKS or /mnt/GAMES"
                 value={editCat.policy.library}
                 aria-invalid={Boolean(editErrors['cat-library']) || undefined}
                 aria-describedby={editErrors['cat-library'] ? 'cat-library-err' : 'cat-library-help'}
-                onChange={(e) => setEditCat({ ...editCat, policy: { ...editCat.policy, library: e.target.value.trim() } })}
+                onChange={(e) =>
+                  setEditCat({ ...editCat, policy: { ...editCat.policy, library: e.target.value.trim() } })
+                }
               />
               {editErrors['cat-library'] ? (
                 <p id="cat-library-err" className="field-error">{editErrors['cat-library']}</p>
@@ -459,7 +551,7 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
 
             <div className="grid-2">
               <div className="field">
-                <label htmlFor="cat-warndays">Unclaimed warn age (days, 0 = 1h with move detection, else 7d)</label>
+                <label htmlFor="cat-warndays">Unclaimed warn age (days, 0 = auto)</label>
                 <input
                   id="cat-warndays"
                   type="number"
@@ -467,13 +559,18 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                   max={36500}
                   value={editCat.policy.warn_days}
                   aria-invalid={Boolean(editErrors['cat-warndays']) || undefined}
-                  aria-describedby={editErrors['cat-warndays'] ? 'cat-warndays-err' : undefined}
+                  aria-describedby={editErrors['cat-warndays'] ? 'cat-warndays-err' : 'cat-warndays-help'}
                   onChange={(e) =>
-                    setEditCat({ ...editCat, policy: { ...editCat.policy, warn_days: parseInt(e.target.value, 10) || 0 } })
+                    setEditCat({
+                      ...editCat,
+                      policy: { ...editCat.policy, warn_days: parseInt(e.target.value, 10) || 0 },
+                    })
                   }
                 />
-                {editErrors['cat-warndays'] && (
+                {editErrors['cat-warndays'] ? (
                   <p id="cat-warndays-err" className="field-error">{editErrors['cat-warndays']}</p>
+                ) : (
+                  <span id="cat-warndays-help" className="field-help">0 uses 1h with move detection, else 7d.</span>
                 )}
               </div>
               <div className="field">
@@ -486,7 +583,10 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                   onChange={(e) =>
                     setEditCat({
                       ...editCat,
-                      policy: { ...editCat.policy, warn_bytes: Math.max(0, parseInt(e.target.value, 10) || 0) * 1024 * 1024 },
+                      policy: {
+                        ...editCat.policy,
+                        warn_bytes: Math.max(0, parseInt(e.target.value, 10) || 0) * 1024 * 1024,
+                      },
                     })
                   }
                 />
@@ -502,7 +602,10 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                   aria-invalid={Boolean(editErrors['cat-expire']) || undefined}
                   aria-describedby={editErrors['cat-expire'] ? 'cat-expire-err' : undefined}
                   onChange={(e) =>
-                    setEditCat({ ...editCat, policy: { ...editCat.policy, expire_days: parseInt(e.target.value, 10) || 0 } })
+                    setEditCat({
+                      ...editCat,
+                      policy: { ...editCat.policy, expire_days: parseInt(e.target.value, 10) || 0 },
+                    })
                   }
                 />
                 {editErrors['cat-expire'] && (
@@ -510,7 +613,7 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                 )}
               </div>
               <div className="field">
-                <label htmlFor="cat-pwhold">Encrypted archive hold (hours, 0 = fail immediately)</label>
+                <label htmlFor="cat-pwhold">Encrypted archive hold (hours, 0 = fail)</label>
                 <input
                   id="cat-pwhold"
                   type="number"
@@ -520,7 +623,10 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                   aria-invalid={Boolean(editErrors['cat-pwhold']) || undefined}
                   aria-describedby={editErrors['cat-pwhold'] ? 'cat-pwhold-err' : undefined}
                   onChange={(e) =>
-                    setEditCat({ ...editCat, policy: { ...editCat.policy, password_hold_hours: parseInt(e.target.value, 10) || 0 } })
+                    setEditCat({
+                      ...editCat,
+                      policy: { ...editCat.policy, password_hold_hours: parseInt(e.target.value, 10) || 0 },
+                    })
                   }
                 />
                 {editErrors['cat-pwhold'] && (
@@ -546,7 +652,7 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
               </div>
             )}
 
-            <div className="btn-row" style={{ justifyContent: 'flex-end' }}>
+            <div className="btn-row modal-footer-actions">
               <button type="button" className="btn" disabled={busy} onClick={() => setEditCat(null)}>
                 Cancel
               </button>
@@ -558,51 +664,95 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
         )}
       </Modal>
 
+      {/* Bind Storage Root Modal — Visual 3-Choice Selectable Cards */}
       <Modal
         open={bindCat !== null}
         title={`Bind Storage Root for "${bindCat || ''}"`}
         description="Choose where this category downloads and publishes finished files. Directories must already exist and be empty."
         onClose={() => setBindCat(null)}
-        maxWidth={580}
+        maxWidth={600}
       >
         <form onSubmit={submitBind} noValidate style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <ErrorSummary errors={bindErrorList} summaryRef={bindErrRef} />
 
-          <fieldset className="field-group">
-            <legend>Storage mode</legend>
-            <label className="checkbox-row">
-              <input
-                type="radio"
-                name="bind-storage-mode"
-                checked={bindMode === 'same'}
-                onChange={() => setBindMode('same')}
-              />
-              <span>
-                <strong>Same drive as main download folder</strong> — instant atomic rename, no extra copy.
-              </span>
-            </label>
-            <label className="checkbox-row">
-              <input
-                type="radio"
-                name="bind-storage-mode"
-                checked={bindMode === 'stage'}
-                onChange={() => setBindMode('stage')}
-              />
-              <span>
-                <strong>Different drive — download on main drive, copy over</strong> — fast NVMe downloads for smaller categories (e.g. audiobooks).
-              </span>
-            </label>
-            <label className="checkbox-row">
-              <input
-                type="radio"
-                name="bind-storage-mode"
-                checked={bindMode === 'work'}
-                onChange={() => setBindMode('work')}
-              />
-              <span>
-                <strong>Different drive — download &amp; unpack directly here</strong> — ideal for large releases (games, 4K remuxes) that exceed your main drive.
-              </span>
-            </label>
+          <fieldset style={{ border: 0, padding: 0, margin: 0 }}>
+            <legend className="section-kicker" style={{ marginBottom: 8 }}>Storage mode</legend>
+            <div className="choice-grid">
+              <label className={`choice-card ${bindMode === 'same' ? 'selected' : ''}`}>
+                <input
+                  type="radio"
+                  name="bind-storage-mode"
+                  checked={bindMode === 'same'}
+                  onChange={() => setBindMode('same')}
+                />
+                <div className="choice-card-body">
+                  <div className="choice-card-title">
+                    <IconDisk size={15} />
+                    <span>Same drive as main download folder</span>
+                  </div>
+                  <div className="field-help">
+                    Instant atomic rename with zero extra copy. Best for TV, movies, and fast shared volumes.
+                  </div>
+                  <div className="choice-flow">
+                    <span>Main Work</span>
+                    <IconArrowRight size={11} />
+                    <span>Atomic Rename</span>
+                    <IconArrowRight size={11} />
+                    <span>Complete</span>
+                  </div>
+                </div>
+              </label>
+
+              <label className={`choice-card ${bindMode === 'stage' ? 'selected' : ''}`}>
+                <input
+                  type="radio"
+                  name="bind-storage-mode"
+                  checked={bindMode === 'stage'}
+                  onChange={() => setBindMode('stage')}
+                />
+                <div className="choice-card-body">
+                  <div className="choice-card-title">
+                    <IconLayers size={15} />
+                    <span>Different drive — download on main drive, copy over</span>
+                  </div>
+                  <div className="field-help">
+                    Fast NVMe downloads for smaller categories (e.g. audiobooks, music), safely staged before publish.
+                  </div>
+                  <div className="choice-flow">
+                    <span>Main Work</span>
+                    <IconArrowRight size={11} />
+                    <span>Copy to Stage</span>
+                    <IconArrowRight size={11} />
+                    <span>Complete</span>
+                  </div>
+                </div>
+              </label>
+
+              <label className={`choice-card ${bindMode === 'work' ? 'selected' : ''}`}>
+                <input
+                  type="radio"
+                  name="bind-storage-mode"
+                  checked={bindMode === 'work'}
+                  onChange={() => setBindMode('work')}
+                />
+                <div className="choice-card-body">
+                  <div className="choice-card-title">
+                    <IconFolder size={15} />
+                    <span>Different drive — download &amp; unpack directly here</span>
+                  </div>
+                  <div className="field-help">
+                    Ideal for huge releases (games, software, 4K remuxes) that exceed your main drive capacity.
+                  </div>
+                  <div className="choice-flow">
+                    <span>Local Work</span>
+                    <IconArrowRight size={11} />
+                    <span>Repair &amp; Unpack</span>
+                    <IconArrowRight size={11} />
+                    <span>Complete</span>
+                  </div>
+                </div>
+              </label>
+            </div>
           </fieldset>
 
           <div className="field">
@@ -671,7 +821,7 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
             </div>
           )}
 
-          <div className="btn-row" style={{ justifyContent: 'flex-end' }}>
+          <div className="btn-row modal-footer-actions">
             <button type="button" className="btn" disabled={busy} onClick={() => setBindCat(null)}>
               Cancel
             </button>

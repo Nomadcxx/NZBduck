@@ -384,16 +384,22 @@ func (p *processing) run() error {
 		return err
 	}
 	appendStageLog(p.db, p.attempt, "Verify", fmt.Sprintf("PAR2 verification complete in %d ms", time.Since(at).Milliseconds()))
+	var unpackInputs []payload
 	for _, f := range p.inputs {
-		if f.partial && !volumeName.MatchString(f.name) && !f.parity {
-			return errors.New("unverified partial not covered by PAR2")
+		if f.partial && !isPAR2VolumeName(f.name) && !f.parity {
+			if !archiveName.MatchString(f.name) && !video.MatchString(f.name) && !subtitle.MatchString(f.name) &&
+				!*p.policy.KeepExtras && (*p.policy.VideoOnly || extra.MatchString(f.name)) {
+				continue
+			}
+			return failure{"unverified partial not covered by PAR2"}
 		}
+		unpackInputs = append(unpackInputs, f)
 		if !archiveName.MatchString(f.name) && !f.parity && !strings.HasSuffix(strings.ToLower(f.name), ".par2") {
 			p.copyBytes = capped(p.copyBytes, p.round(f.size))
 		}
 	}
 	at = time.Now()
-	files, err := p.unpack(p.inputs, 0)
+	files, err := p.unpack(unpackInputs, 0)
 	if err != nil {
 		return err
 	}

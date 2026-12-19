@@ -10,6 +10,7 @@ interface ModalProps {
   description?: string;
   onClose: () => void;
   maxWidth?: number;
+  variant?: 'dialog' | 'drawer';
   children: React.ReactNode;
 }
 
@@ -19,11 +20,13 @@ export const Modal: React.FC<ModalProps> = ({
   description,
   onClose,
   maxWidth = 620,
+  variant = 'dialog',
   children,
 }) => {
   const titleId = useId();
   const descId = useId();
   const cardRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -33,9 +36,14 @@ export const Modal: React.FC<ModalProps> = ({
     document.body.style.overflow = 'hidden';
 
     const card = cardRef.current;
-    const focusables = card ? Array.from(card.querySelectorAll<HTMLElement>(FOCUSABLE)) : [];
-    const initial = focusables.find((el) => !el.dataset.modalClose) || focusables[0] || card;
-    initial?.focus();
+    if (variant === 'drawer') {
+      card?.focus({ preventScroll: true });
+      if (bodyRef.current) bodyRef.current.scrollTop = 0;
+    } else {
+      const focusables = card ? Array.from(card.querySelectorAll<HTMLElement>(FOCUSABLE)) : [];
+      const initial = focusables.find((el) => !el.dataset.modalClose) || focusables[0] || card;
+      initial?.focus({ preventScroll: true });
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -74,13 +82,15 @@ export const Modal: React.FC<ModalProps> = ({
         returnFocusRef.current.focus();
       }
     };
-  }, [open, onClose]);
+  }, [open, onClose, variant]);
 
   if (!open) return null;
 
+  const isDrawer = variant === 'drawer';
+
   return (
     <div
-      className="modal-backdrop"
+      className={`modal-backdrop ${isDrawer ? 'drawer-mode' : ''}`}
       role="presentation"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -88,7 +98,7 @@ export const Modal: React.FC<ModalProps> = ({
     >
       <div
         ref={cardRef}
-        className="modal-card"
+        className={isDrawer ? 'inspector-drawer' : 'modal-card'}
         style={{ maxWidth }}
         role="dialog"
         aria-modal="true"
@@ -96,8 +106,15 @@ export const Modal: React.FC<ModalProps> = ({
         aria-describedby={description ? descId : undefined}
         tabIndex={-1}
       >
-        <div className="card-header" style={{ marginBottom: 0 }}>
-          <h2 id={titleId} className="card-title">{title}</h2>
+        <div className="modal-header">
+          <div style={{ minWidth: 0 }}>
+            <h2 id={titleId} className="modal-title">{title}</h2>
+            {description && (
+              <p id={descId} className="modal-desc">
+                {description}
+              </p>
+            )}
+          </div>
           <button
             type="button"
             className="btn btn-icon"
@@ -108,12 +125,7 @@ export const Modal: React.FC<ModalProps> = ({
             <IconClose />
           </button>
         </div>
-        {description && (
-          <p id={descId} className="page-desc" style={{ marginTop: -4 }}>
-            {description}
-          </p>
-        )}
-        {children}
+        <div ref={bodyRef} className="modal-body">{children}</div>
       </div>
     </div>
   );
@@ -143,7 +155,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   onCancel,
 }) => (
   <Modal open={open} title={title} description={description} onClose={onCancel} maxWidth={480}>
-    <div className="btn-row" style={{ justifyContent: 'flex-end', marginTop: 4 }}>
+    <div className="btn-row modal-footer-actions">
       <button type="button" className="btn" disabled={busy} onClick={onCancel}>
         {cancelLabel}
       </button>
@@ -173,7 +185,7 @@ export const ErrorSummary: React.FC<{
   return (
     <div ref={summaryRef} className="alert alert-error error-summary" role="alert" tabIndex={-1}>
       <IconAlert />
-      <div>
+      <div style={{ minWidth: 0 }}>
         <strong>{title}</strong>
         <ul className="error-summary-list">
           {errors.map((err, i) => (

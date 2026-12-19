@@ -5,14 +5,13 @@ import {
   AuthStatus,
   CategoryView,
   DiskResponse,
-  formatBytes,
   formatSpeed,
   HistoryItem,
   QueueResponse,
   setCSRFToken,
 } from './api';
 import { FirstRunWizard, LoginScreen } from './components/AuthViews';
-import { BrandIcon, BrandWordmark } from './components/Brand';
+import { BrandIcon, BrandWordmark, SpectrumBar } from './components/Brand';
 import { CategoriesView } from './components/CategoriesView';
 import { DiskView } from './components/DiskView';
 import { HistoryView } from './components/HistoryView';
@@ -35,9 +34,10 @@ import {
   IconLogout,
   IconMenu,
   IconMoon,
-  IconPause,
-  IconPlay,
+  IconPlus,
   IconQueue,
+  IconRailCollapse,
+  IconRailExpand,
   IconServer,
   IconSettings,
   IconSun,
@@ -64,7 +64,18 @@ interface Toast {
 }
 
 const THEME_KEY = 'nzbduck-theme';
-const validTabs: Tab[] = ['queue', 'history', 'disk', 'servers', 'categories', 'settings', 'keys', 'logs', 'import'];
+const COMPACT_KEY = 'nzbduck-nav-compact';
+const validTabs: Tab[] = [
+  'queue',
+  'history',
+  'disk',
+  'servers',
+  'categories',
+  'settings',
+  'keys',
+  'logs',
+  'import',
+];
 
 function tabFromHash(): Tab {
   const raw = window.location.hash.replace(/^#/, '') as Tab;
@@ -79,18 +90,29 @@ function initialTheme(): ThemeMode {
   }
 }
 
+function initialCompact(): boolean {
+  try {
+    return localStorage.getItem(COMPACT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export const App: React.FC = () => {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(initialTheme);
+  const [compactNav, setCompactNav] = useState<boolean>(initialCompact);
   const [tab, setTab] = useState<Tab>(tabFromHash);
   const [navOpen, setNavOpen] = useState(false);
   const [liveUpdates, setLiveUpdates] = useState(true);
   const [lastUpdated, setLastUpdated] = useState<string>('');
   const [queue, setQueue] = useState<QueueResponse | null>(null);
+  const [speedHistory, setSpeedHistory] = useState<number[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [disk, setDisk] = useState<DiskResponse | null>(null);
   const [categories, setCategories] = useState<CategoryView[]>([]);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [addSignal, setAddSignal] = useState(0);
   const mainRef = useRef<HTMLElement>(null);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -103,17 +125,29 @@ export const App: React.FC = () => {
     }
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute('content', theme === 'light' ? '#FAF9F5' : '#0D0F12');
+      meta.setAttribute('content', theme === 'light' ? '#FAF8F3' : '#111318');
     }
     try {
       localStorage.setItem(THEME_KEY, theme);
     } catch {
-      // Ignore storage errors in restricted environments
+      // Ignore storage errors
     }
   }, [theme]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(COMPACT_KEY, compactNav ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+  }, [compactNav]);
+
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const toggleCompactNav = useCallback(() => {
+    setCompactNav((prev) => !prev);
   }, []);
 
   const notify = useCallback((msg: string, isError = false) => {
@@ -139,10 +173,13 @@ export const App: React.FC = () => {
         apiFetch<{ categories: CategoryView[] }>('/api/v1/categories'),
       ]);
       setQueue(q);
+      setSpeedHistory((prev) => [...prev.slice(-59), Math.max(0, q.speed_bytes_per_sec || 0)]);
       setHistory(h.items || []);
       setDisk(d);
       setCategories(c.categories || []);
-      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+      setLastUpdated(
+        new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      );
     } catch (err) {
       if (err instanceof APIError && err.status === 401) {
         setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
@@ -189,6 +226,15 @@ export const App: React.FC = () => {
     window.requestAnimationFrame(() => mainRef.current?.focus());
   };
 
+  const triggerAddNzb = () => {
+    setNavOpen(false);
+    if (tab !== 'queue') {
+      setTab('queue');
+      window.location.hash = 'queue';
+    }
+    setAddSignal((n) => n + 1);
+  };
+
   const logout = async () => {
     await apiFetch('/api/v1/auth/logout', { method: 'POST', body: '{}' }).catch(() => {});
     setCSRFToken('');
@@ -197,9 +243,15 @@ export const App: React.FC = () => {
 
   if (!auth) {
     return (
-      <main className="auth-center">
-        <div className="card" role="status" aria-live="polite">Connecting to NZBduck...</div>
-      </main>
+      <>
+        <SpectrumBar />
+        <main className="auth-center">
+          <div className="card" role="status" aria-live="polite" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <BrandIcon size={32} />
+            <span>Connecting to NZBduck...</span>
+          </div>
+        </main>
+      </>
     );
   }
 
@@ -212,7 +264,13 @@ export const App: React.FC = () => {
         onToggleTheme={toggleTheme}
         onComplete={(a, openImport) => {
           if (openImport) navigate('import');
-          setAuth({ ...auth, setup_complete: true, authenticated: true, username: a.username, csrf_token: a.csrf_token });
+          setAuth({
+            ...auth,
+            setup_complete: true,
+            authenticated: true,
+            username: a.username,
+            csrf_token: a.csrf_token,
+          });
         }}
       />
     );
@@ -231,23 +289,49 @@ export const App: React.FC = () => {
   }
 
   const warnCount = (disk?.warnings || []).length;
-  const queueCount = (queue?.items || []).length;
+  const queueItems = queue?.items || [];
+  const queueCount = queueItems.length;
+  const speed = queue?.speed_bytes_per_sec || 0;
+  const isDownloading =
+    speed > 0 || queueItems.some((i) => i.state === 'downloading' || i.state === 'checking');
 
-  const navItem = (id: Tab, label: string, icon: React.ReactNode, badge?: React.ReactNode) => (
+  const navItem = (
+    id: Tab,
+    label: string,
+    shortLabel: string,
+    icon: React.ReactNode,
+    count?: number,
+    isWarn?: boolean,
+  ) => (
     <button
       type="button"
       className={`nav-btn ${tab === id ? 'active' : ''}`}
       aria-current={tab === id ? 'page' : undefined}
+      aria-label={compactNav ? label : undefined}
+      title={compactNav ? label : undefined}
       onClick={() => navigate(id)}
     >
-      {icon}
-      <span>{label}</span>
-      {badge}
+      <span className="nav-icon-pill">
+        {icon}
+        {count && count > 0 ? (
+          <span className={`nav-rail-badge ${isWarn ? 'warn' : ''}`} aria-hidden="true">
+            {count > 99 ? '99+' : count}
+          </span>
+        ) : null}
+      </span>
+      <span className="nav-full-label">{label}</span>
+      <span className="nav-rail-label" aria-hidden="true">{shortLabel}</span>
+      {count && count > 0 ? (
+        <span className={`nav-badge tabular ${isWarn ? 'warn' : ''}`} aria-hidden="true">
+          {count}
+        </span>
+      ) : null}
     </button>
   );
 
   return (
     <div className="app-shell">
+      <SpectrumBar active={isDownloading} />
       <a className="skip-link" href="#main-content">Skip to main content</a>
 
       {navOpen && (
@@ -261,18 +345,42 @@ export const App: React.FC = () => {
         />
       )}
 
-      <aside className={`sidebar ${navOpen ? 'open' : ''}`} aria-label="Main navigation">
-        <div className="brand">
-          <BrandIcon size={32} />
-          <div>
-            <div className="brand-title">
+      {/* M3 Expandable Navigation Drawer <-> Compact Navigation Rail */}
+      <aside
+        className={`m3-nav ${compactNav ? 'compact' : ''} ${navOpen ? 'open' : ''}`}
+        aria-label="Main navigation"
+      >
+        <div className="m3-nav-header">
+          <BrandIcon size={compactNav ? 38 : 36} />
+          <div className="m3-brand-meta">
+            <div className="m3-brand-title">
               <BrandWordmark />
             </div>
-            <div className="brand-sub">SAB API {auth.version}</div>
+            <div className="m3-brand-sub">
+              <span
+                className={`live-dot ${isDownloading ? 'downloading' : queue?.paused ? 'paused' : ''}`}
+                aria-hidden="true"
+              />
+              <span>SAB API {auth.version}</span>
+            </div>
           </div>
+
+          {!compactNav && (
+            <button
+              type="button"
+              className="btn btn-icon hide-mobile"
+              aria-label="Enable compact navigation mode"
+              aria-pressed={compactNav}
+              title="Compact mode"
+              onClick={toggleCompactNav}
+            >
+              <IconRailCollapse />
+            </button>
+          )}
+
           <button
             type="button"
-            className="btn btn-icon mobile-menu-btn"
+            className="btn btn-icon mobile-only-btn"
             style={{ marginLeft: 'auto' }}
             aria-label="Close navigation menu"
             onClick={() => {
@@ -284,132 +392,182 @@ export const App: React.FC = () => {
           </button>
         </div>
 
+        {/* M3 Extended FAB (Expanded) / Square-Rounded FAB (Compact Rail) */}
+        <button
+          type="button"
+          className="m3-fab"
+          aria-label="Add NZB"
+          title="Add NZB"
+          onClick={triggerAddNzb}
+        >
+          <IconPlus size={20} />
+          <span className="nav-full-label">Add NZB</span>
+        </button>
+
         <nav className="nav-group" aria-label="Primary sections">
           <div className="nav-section">Activity</div>
-          {navItem(
-            'queue',
-            'Queue',
-            <IconQueue />,
-            queueCount > 0 ? <span className="nav-badge tabular" aria-hidden="true">{queueCount}</span> : undefined,
-          )}
-          {navItem('history', 'History', <IconHistory />)}
-          {navItem(
-            'disk',
-            'Disk Report',
-            <IconDisk />,
-            warnCount > 0 ? <span className="nav-badge warn tabular" aria-hidden="true">{warnCount}</span> : undefined,
-          )}
+          {navItem('queue', 'Queue', 'Queue', <IconQueue />, queueCount)}
+          {navItem('history', 'History', 'History', <IconHistory />, history.length)}
+          {navItem('disk', 'Disk Report', 'Disk', <IconDisk />, warnCount, true)}
 
-          <div className="nav-section">Configuration</div>
-          {navItem('servers', 'Servers', <IconServer />)}
-          {navItem('categories', 'Categories', <IconFolder />)}
-          {navItem('settings', 'General Settings', <IconSettings />)}
-          {navItem('keys', 'API Keys', <IconKey />)}
+          <div className="nav-rail-divider" aria-hidden="true" />
+          <div className="nav-section">Storage &amp; Routing</div>
+          {navItem('categories', 'Categories', 'Routes', <IconFolder />)}
+          {navItem('servers', 'Servers', 'Servers', <IconServer />)}
 
-          <div className="nav-section">Operations</div>
-          {navItem('logs', 'Logs', <IconTerminal />)}
-          {navItem('import', 'Import settings', <IconImport />)}
+          <div className="nav-rail-divider" aria-hidden="true" />
+          <div className="nav-section">System</div>
+          {navItem('settings', 'General Settings', 'Settings', <IconSettings />)}
+          {navItem('keys', 'API Keys', 'Keys', <IconKey />)}
+          {navItem('logs', 'Logs', 'Logs', <IconTerminal />)}
+          {navItem('import', 'Import settings', 'Import', <IconImport />)}
         </nav>
 
-        <div className="sidebar-footer">
-          <div className="field-help" style={{ padding: '0 10px' }}>
-            Signed in as <strong>{auth.username}</strong>
-          </div>
-          <button type="button" className="nav-btn" onClick={logout}>
-            <IconLogout />
-            <span>Sign out</span>
-          </button>
+        <div className="m3-nav-footer">
+          {compactNav ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-icon hide-mobile"
+                aria-label="Exit compact navigation mode"
+                aria-pressed={compactNav}
+                title="Expand navigation"
+                onClick={toggleCompactNav}
+              >
+                <IconRailExpand />
+              </button>
+              <button
+                type="button"
+                className="btn btn-icon"
+                aria-pressed={theme === 'light'}
+                aria-label={
+                  theme === 'dark'
+                    ? 'Switch to RubberDuck Daylight light theme'
+                    : 'Switch to DarkDuck Obsidian dark theme'
+                }
+                title={theme === 'dark' ? 'Switch to Daylight' : 'Switch to Obsidian'}
+                onClick={toggleTheme}
+              >
+                {theme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
+              </button>
+              <button
+                type="button"
+                className="btn btn-icon"
+                aria-label="Sign out"
+                title={`Sign out (${auth.username})`}
+                onClick={logout}
+              >
+                <IconLogout size={17} />
+              </button>
+            </>
+          ) : (
+            <div className="m3-footer-row">
+              <div className="m3-user-pill">
+                <div className="user-avatar" aria-hidden="true">
+                  {(auth.username || 'A').slice(0, 1)}
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {auth.username}
+                  </div>
+                  <div className="field-help" style={{ fontSize: 11 }}>
+                    {queue?.paused ? 'Paused' : isDownloading ? formatSpeed(speed) : 'Ready'}
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                <button
+                  type="button"
+                  className="btn btn-icon"
+                  aria-pressed={theme === 'light'}
+                  aria-label={
+                    theme === 'dark'
+                      ? 'Switch to RubberDuck Daylight light theme'
+                      : 'Switch to DarkDuck Obsidian dark theme'
+                  }
+                  title={theme === 'dark' ? 'Switch to Daylight' : 'Switch to Obsidian'}
+                  onClick={toggleTheme}
+                >
+                  {theme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-icon"
+                  aria-label="Sign out"
+                  title="Sign out"
+                  onClick={logout}
+                >
+                  <IconLogout size={17} />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </aside>
 
       <div className="main-area">
-        <header className="topbar">
-          <button
-            ref={menuBtnRef}
-            type="button"
-            className="btn btn-icon mobile-menu-btn"
-            aria-label="Open navigation menu"
-            aria-expanded={navOpen}
-            onClick={() => setNavOpen(true)}
-          >
-            <IconMenu />
-          </button>
-
-          <div className="telemetry-strip">
-            <span className="telemetry-pill tabular">
-              Speed: <strong>{formatSpeed(queue?.speed_bytes_per_sec || 0)}</strong>
-            </span>
-            {disk && (
-              <span className="telemetry-pill tabular">
-                Free: <strong>{formatBytes(disk.report.available)}</strong>
-              </span>
-            )}
+        {/* Clean single-row Mobile App Bar (<= 960px only) */}
+        <header className="mobile-topbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <button
+              ref={menuBtnRef}
               type="button"
-              className="btn btn-sm"
-              aria-pressed={!liveUpdates}
-              title={lastUpdated ? `Last updated ${lastUpdated}` : 'Toggle live polling'}
-              onClick={() => setLiveUpdates((v) => !v)}
+              className="btn btn-icon mobile-only-btn"
+              aria-label="Open navigation menu"
+              aria-expanded={navOpen}
+              onClick={() => setNavOpen(true)}
             >
-              <span className={`live-dot ${liveUpdates ? '' : 'paused'}`} aria-hidden="true" />
-              {liveUpdates ? <IconPause size={13} /> : <IconPlay size={13} />}
-              <span>{liveUpdates ? 'Live' : 'Paused'}</span>
-              {lastUpdated && <span className="field-help tabular">({lastUpdated})</span>}
+              <IconMenu />
             </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              aria-pressed={theme === 'light'}
-              aria-label={theme === 'dark' ? 'Switch to RubberDuck Daylight light theme' : 'Switch to DarkDuck Obsidian dark theme'}
-              title={theme === 'dark' ? 'Switch to RubberDuck Daylight' : 'Switch to DarkDuck Obsidian'}
-              onClick={toggleTheme}
-            >
-              {theme === 'dark' ? <IconSun size={14} /> : <IconMoon size={14} />}
-              <span>{theme === 'dark' ? 'Daylight' : 'Obsidian'}</span>
-            </button>
+            <BrandIcon size={26} />
+            <BrandWordmark />
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span className="badge badge-muted mono tabular">{formatSpeed(speed)}</span>
             {warnCount > 0 && (
               <button
                 type="button"
-                className="btn btn-sm btn-danger"
+                className="btn btn-xs btn-warn"
+                aria-label={`${warnCount} disk notice${warnCount > 1 ? 's' : ''}, inspect Disk Report`}
                 onClick={() => navigate('disk')}
               >
-                <IconAlert size={14} /> {warnCount} Warning{warnCount > 1 ? 's' : ''}
+                <IconAlert size={14} />
+                <span className="tabular">{warnCount}</span>
               </button>
             )}
           </div>
         </header>
 
         <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-          {queueCount} {queueCount === 1 ? 'job' : 'jobs'} in queue; {warnCount} active {warnCount === 1 ? 'warning' : 'warnings'}.
+          {queueCount} {queueCount === 1 ? 'job' : 'jobs'} in queue; {warnCount} active{' '}
+          {warnCount === 1 ? 'warning' : 'warnings'}.
         </div>
 
         <main ref={mainRef} id="main-content" className="page-content" tabIndex={-1}>
-          {warnCount > 0 && tab !== 'disk' && (
-            <div className="alert alert-warn" role="status">
-              <IconAlert />
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, flex: 1 }}>
-                <span>
-                  <strong>{warnCount} active warning{warnCount > 1 ? 's' : ''}:</strong>{' '}
-                  {(disk?.warnings || [])[0]?.message}
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => navigate('disk')}
-                >
-                  Inspect Disk Report
-                </button>
-              </div>
-            </div>
-          )}
-
           {tab === 'queue' && (
-            <QueueView queue={queue} categories={categories} onRefresh={refreshCore} onNotify={notify} />
+            <QueueView
+              queue={queue}
+              speedHistory={speedHistory}
+              categories={categories}
+              disk={disk}
+              liveUpdates={liveUpdates}
+              lastUpdated={lastUpdated}
+              addSignal={addSignal}
+              onToggleLive={() => setLiveUpdates((v) => !v)}
+              onOpenDisk={() => navigate('disk')}
+              onRefresh={refreshCore}
+              onNotify={notify}
+            />
           )}
           {tab === 'history' && (
-            <HistoryView items={history} onRefresh={refreshCore} onNotify={notify} />
+            <HistoryView
+              items={history}
+              categories={categories}
+              onRefresh={refreshCore}
+              onNotify={notify}
+            />
           )}
-          {tab === 'disk' && <DiskView disk={disk} />}
+          {tab === 'disk' && <DiskView disk={disk} categories={categories} onNotify={notify} />}
           {tab === 'servers' && <ServersView onNotify={notify} />}
           {tab === 'categories' && (
             <CategoriesView categories={categories} onRefresh={refreshCore} onNotify={notify} />
@@ -427,7 +585,11 @@ export const App: React.FC = () => {
 
       <div className="toast-area" aria-live="polite" aria-atomic="true">
         {toasts.map((t) => (
-          <div key={t.id} className={`toast ${t.isError ? 'error' : ''}`} role={t.isError ? 'alert' : 'status'}>
+          <div
+            key={t.id}
+            className={`toast ${t.isError ? 'error' : ''}`}
+            role={t.isError ? 'alert' : 'status'}
+          >
             {t.msg}
           </div>
         ))}

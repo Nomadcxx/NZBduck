@@ -487,7 +487,34 @@ func (j download) writeFiles(ctx context.Context, f fetcher, dir *os.File, parts
 			}
 		}
 		if err != nil {
-			if _, ok := errors.AsType[missingArticle](err); ok {
+			if lost, ok := errors.AsType[missingArticle](err); ok {
+				if j.missing != nil && j.dest != nil {
+					j.missing[lost.ID] = true
+					gap[r.idx] = true
+					totalRem--
+					rem[r.idx]--
+					if cap(r.data) > reuseLimit {
+						r.data = nil
+					}
+					pl.slots <- r.data[:0]
+					if rem[r.idx] == 0 {
+						if p.file == nil && sizes[r.idx] > 0 {
+							*remaining -= sizes[r.idx]
+							sizes[r.idx] = 0
+						}
+						if p.file != nil && len(p.pending) > 0 {
+							if err := j.checkpoint(dir, p, p.pending); err != nil {
+								return fmt.Errorf("file %d: %w", r.idx+1, err)
+							}
+							p.pending = nil
+						}
+						if err := failpoint("file-done"); err != nil {
+							return err
+						}
+						pl.fileSlots <- struct{}{}
+					}
+					continue
+				}
 				// Stop fetching, let already-complete files finish cleanly, then return missingArticle.
 				pl.stop()
 				for inFinish > 0 {
@@ -651,9 +678,26 @@ func article(ctx context.Context, c *nntppool.Client, s segment, timing *downloa
 	if buf.Cap() == 0 {
 		buf.Grow(int(min(s.Bytes, reuseLimit)))
 	}
+	var body *nntppool.ArticleBody
+	var err error
 	part, cancel := context.WithTimeout(ctx, segmentTimeout)
-	body, err := c.Fetch(part, nntppool.Req{MessageID: s.ID, Writer: buf})
-	cancel()
+	defer cancel()
+	for attempt := range 2 {
+		if attempt > 0 {
+			buf.Reset()
+			t := time.NewTimer(time.Duration(attempt) * 200 * time.Millisecond)
+			select {
+			case <-t.C:
+			case <-part.Done():
+				t.Stop()
+				return nntppool.YEncMeta{}, nil, providerError(fmt.Sprintf("NNTP fetch failed at segment %d", s.Number), err)
+			}
+		}
+		body, err = c.Fetch(part, nntppool.Req{MessageID: s.ID, Writer: buf})
+		if err == nil || !errors.Is(err, nntppool.ErrMaxConnections) {
+			break
+		}
+	}
 	if err != nil {
 		if errors.Is(err, nntppool.ErrCRCMismatch) {
 			return nntppool.YEncMeta{}, nil, errors.New("article CRC mismatch")

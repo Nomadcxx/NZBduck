@@ -208,11 +208,13 @@ type mockNNTP struct {
 	addr                            string
 	bodies                          atomic.Int32
 	missing, corrupt, stall, reject atomic.Bool
+	maxConns                        atomic.Int32
 	// drop closes the connection partway through the second file's body.
 	// misplace makes the first file's second part overlap its first.
 	drop, misplace atomic.Bool
 	// hang leaves STAT unanswered until the client drops the connection.
-	hang atomic.Bool
+	statLies atomic.Bool
+	hang     atomic.Bool
 	// posts serves articles that tests add by message ID, with brackets.
 	// gone answers 430 for the IDs it holds.
 	posts, gone sync.Map
@@ -232,6 +234,20 @@ func (m *mockNNTP) fetched(id string) int32 {
 		return n.(*atomic.Int32).Load()
 	}
 	return 0
+}
+func (m *mockNNTP) hitMaxConns() bool {
+	for {
+		n := m.maxConns.Load()
+		if n == 0 {
+			return false
+		}
+		if n < 0 {
+			return true
+		}
+		if m.maxConns.CompareAndSwap(n, n-1) {
+			return true
+		}
+	}
 }
 
 // mockPost is one yEnc article of a posted file.
@@ -282,6 +298,8 @@ func (m *mockNNTP) handle(conn net.Conn) {
 			switch {
 			case strings.HasPrefix(id, "USER "):
 				fmt.Fprint(conn, "381 password required\r\n")
+			case m.hitMaxConns():
+				fmt.Fprint(conn, "502 too many connections\r\n")
 			case m.reject.Load():
 				fmt.Fprint(conn, "481 rejected\r\n")
 			default:
@@ -295,7 +313,7 @@ func (m *mockNNTP) handle(conn net.Conn) {
 				io.Copy(io.Discard, conn)
 				return
 			}
-			if m.missing.Load() || gone {
+			if !m.statLies.Load() && (m.missing.Load() || gone) {
 				fmt.Fprint(conn, "430 missing\r\n")
 			} else {
 				fmt.Fprintf(conn, "223 0 %s\r\n", id)
@@ -770,5 +788,37 @@ func TestRateLimit(t *testing.T) {
 	}
 	if err := e.try("fetch"); err == nil || !strings.Contains(err.Error(), "rate_limit_bytes") {
 		t.Fatalf("negative limit: %v", err)
+	}
+}
+
+func TestProviderMaxConnections(t *testing.T) {
+	e := newEnv(t)
+	m := serveNNTPS(t, trusted)
+	e.secure(m)
+
+	// Persistent 502 during AUTHINFO PASS must report connection limit, not
+	// rejected credentials.
+	m.maxConns.Store(-1)
+	for _, precheck := range []string{"true", "false"} {
+		e.secure(m)
+		cfg := filepath.Join(e.state, "config.toml")
+		data := e.read(cfg)
+		e.must(os.WriteFile(cfg, []byte("precheck="+precheck+"\n"+data), 0600))
+		if err := e.try("fetch"); err == nil || !strings.Contains(err.Error(), "connection limit reached") || strings.Contains(err.Error(), "authentication rejected") {
+			t.Fatalf("precheck=%s: %v", precheck, err)
+		}
+		if j := e.job(1); j.State != "held" || !strings.Contains(j.Reason, "connection limit reached") {
+			t.Fatalf("precheck=%s: job %+v", precheck, j)
+		}
+		e.expire()
+	}
+
+	// A single transient 502 during BODY auth retry recovers without holding.
+	m.maxConns.Store(1)
+	e.secure(m)
+	cfg := filepath.Join(e.state, "config.toml")
+	e.must(os.WriteFile(cfg, []byte("precheck=false\n"+strings.Replace(e.read(cfg), "password=\"secret\"", "password=\"secret\"\nconnections=2", 1)), 0600))
+	if out := e.call("fetch"); out != "1\n" {
+		t.Fatalf("transient 502 did not recover: %q", out)
 	}
 }

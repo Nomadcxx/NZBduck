@@ -16,9 +16,88 @@ import (
 )
 
 var (
-	errCoverage = errors.New("article unavailable, repair coverage unknown")
-	volumeName  = regexp.MustCompile(`(?i)\.vol\d+\+(\d+)\.par2$`)
+	errCoverage   = errors.New("article unavailable, repair coverage unknown")
+	volumeName    = regexp.MustCompile(`(?i)\.vol\d+\+(\d+)\.par2$`)
+	seqVolumeName = regexp.MustCompile(`(?i)\.vol-\d+\.par2$`)
 )
+
+func isPAR2VolumeName(name string) bool {
+	return volumeName.MatchString(name) || seqVolumeName.MatchString(name)
+}
+
+func segmentsBytes(segs []segment) int64 {
+	var total int64
+	for _, s := range segs {
+		total = capped(total, s.Bytes)
+	}
+	return total
+}
+
+// seqVolumeGroups identifies indexers' sequential .vol-NN.par2 naming when a
+// base prefix has no plain .par2 index and at least two .vol-NN.par2 files.
+// The smallest file in each group is treated as the candidate PAR2 index and
+// the rest as recovery volumes.
+func seqVolumeGroups(n *nzb) (indexes, volumes map[int]bool) {
+	plainBases := map[string]bool{}
+	type entry struct {
+		idx   int
+		segs  int
+		bytes int64
+	}
+	groups := map[string][]entry{}
+	for i, f := range n.Files {
+		name := subjectName(f.Subject)
+		lower := strings.ToLower(name)
+		if !strings.HasSuffix(lower, ".par2") || volumeName.MatchString(name) {
+			continue
+		}
+		if loc := seqVolumeName.FindStringIndex(lower); loc != nil {
+			base := lower[:loc[0]]
+			groups[base] = append(groups[base], entry{i, len(f.Segments), segmentsBytes(f.Segments)})
+		} else {
+			plainBases[lower[:len(lower)-len(".par2")]] = true
+		}
+	}
+	if len(groups) == 0 {
+		return nil, nil
+	}
+	indexes = map[int]bool{}
+	volumes = map[int]bool{}
+	for base, list := range groups {
+		if plainBases[base] {
+			for _, e := range list {
+				volumes[e.idx] = true
+			}
+			continue
+		}
+		if len(list) < 2 {
+			continue
+		}
+		best := list[0]
+		maxSegs, maxBytes := list[0].segs, list[0].bytes
+		for _, e := range list[1:] {
+			if e.segs > maxSegs {
+				maxSegs = e.segs
+			}
+			if e.bytes > maxBytes {
+				maxBytes = e.bytes
+			}
+			if e.segs < best.segs || (e.segs == best.segs && (e.bytes < best.bytes || (e.bytes == best.bytes && e.idx < best.idx))) {
+				best = e
+			}
+		}
+		if best.segs >= maxSegs && best.bytes >= maxBytes {
+			continue
+		}
+		indexes[best.idx] = true
+		for _, e := range list {
+			if e.idx != best.idx {
+				volumes[e.idx] = true
+			}
+		}
+	}
+	return indexes, volumes
+}
 
 // subjectName returns the quoted file name that posters put in subjects.
 func subjectName(subject string) string {
@@ -142,8 +221,9 @@ func health(ctx context.Context, c *nntppool.Client, n *nzb, missing map[string]
 	var sets []set
 	var carried int64
 	index := map[int]bool{}
+	_, seqVol := seqVolumeGroups(n)
 	for i, name := range names {
-		if !strings.HasSuffix(strings.ToLower(name), ".par2") || volumeName.MatchString(name) {
+		if !strings.HasSuffix(strings.ToLower(name), ".par2") || volumeName.MatchString(name) || seqVol[i] {
 			continue
 		}
 		data, err := fetchFile(ctx, c, n.Files[i].Segments, missing)
@@ -151,7 +231,11 @@ func health(ctx context.Context, c *nntppool.Client, n *nzb, missing map[string]
 			continue
 		}
 		if slice, files, recovery, err := parsePAR2(data); err == nil {
-			sets = append(sets, set{name[:len(name)-len(".par2")], slice, files})
+			base := name[:len(name)-len(".par2")]
+			if loc := seqVolumeName.FindStringIndex(name); loc != nil {
+				base = name[:loc[0]]
+			}
+			sets = append(sets, set{base, slice, files})
 			index[i], carried = true, capped(carried, recovery)
 		}
 	}
@@ -234,15 +318,17 @@ func (r repairCandidate) Error() string {
 // volume splits a recovery volume's name into its set's base name and the
 // blocks the name claims. It returns an empty base for other names.
 func volume(name string) (string, int64) {
-	m := volumeName.FindStringSubmatch(name)
-	if m == nil {
-		return "", 0
+	if m := volumeName.FindStringSubmatch(name); m != nil {
+		claimed, err := strconv.ParseInt(m[1], 10, 64)
+		if err != nil {
+			claimed = math.MaxInt64
+		}
+		return name[:len(name)-len(m[0])], claimed
 	}
-	claimed, err := strconv.ParseInt(m[1], 10, 64)
-	if err != nil {
-		claimed = math.MaxInt64
+	if loc := seqVolumeName.FindStringIndex(name); loc != nil {
+		return name[:loc[0]], 0
 	}
-	return name[:len(name)-len(m[0])], claimed
+	return "", 0
 }
 
 // capped adds without overflow.
