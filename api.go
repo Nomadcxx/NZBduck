@@ -59,13 +59,13 @@ func (d *daemon) registerNativeAPI(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /api/v1/settings", d.requireRead(d.handleAPISettingsGet))
 	mux.HandleFunc("PUT /api/v1/settings", d.requireWrite(d.handleAPISettingsPut))
+	mux.HandleFunc("POST /api/v1/settings/rebind", d.requireWrite(d.handleAPIRebind))
 	mux.HandleFunc("POST /api/v1/settings/init-root", d.requireWrite(d.handleAPISettingsInitRoot))
 
 	mux.HandleFunc("GET /api/v1/keys", d.requireRead(d.handleAPIKeysGet))
 	mux.HandleFunc("POST /api/v1/keys/regenerate", d.requireWrite(d.handleAPIKeysRegenerate))
 
-	mux.HandleFunc("POST /api/v1/import/sab/preview", d.requireWrite(d.handleAPISABImportPreview))
-	mux.HandleFunc("POST /api/v1/import/sab/apply", d.requireWrite(d.handleAPISABImportApply))
+	mux.HandleFunc("POST /api/v1/import/{source}/{action}", d.requireWrite(d.handleAPIImport))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -1014,6 +1014,10 @@ func (d *daemon) handleAPIServersTest(w http.ResponseWriter, r *http.Request) {
 		Connections: 1,
 		Plaintext:   req.Plaintext,
 	}
+	writeServerTest(w, r, sc)
+}
+
+func writeServerTest(w http.ResponseWriter, r *http.Request, sc serverConfig) {
 	dur, err := testServerConnection(r.Context(), sc)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -1338,45 +1342,59 @@ func (d *daemon) handleAPIKeysRegenerate(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-func (d *daemon) handleAPISABImportPreview(w http.ResponseWriter, r *http.Request) {
+func (d *daemon) handleAPIImport(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Content string `json:"content"`
-	}
-	if err := decodeJSON(r, &req, 2<<20); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	res, err := parseSABIni(req.Content)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *daemon) handleAPISABImportApply(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Content string `json:"content"`
+		Server  *int   `json:"server"`
 		sabImportOptions
 	}
-	if err := decodeJSON(r, &req, 2<<20); err != nil {
+	if err := decodeJSON(r, &req, 4<<20); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	parsed, err := parseSABIni(req.Content)
+	var parse func(string) (sabImportResult, error)
+	switch r.PathValue("source") {
+	case "sab":
+		parse = parseSABIni
+	case "nzbget":
+		parse = parseNZBGet
+	default:
+		writeErr(w, http.StatusNotFound, "unknown import source")
+		return
+	}
+	parsed, err := parse(req.Content)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := d.updateConfig(func(c *config) error {
-		return applySABImportConfig(c, parsed, req.sabImportOptions)
+	switch r.PathValue("action") {
+	case "preview":
+		writeJSON(w, http.StatusOK, parsed)
+		return
+	case "test":
+		if req.Server == nil || *req.Server < 0 || *req.Server >= len(parsed.Servers) {
+			writeErr(w, http.StatusBadRequest, "select a server from the preview")
+			return
+		}
+		writeServerTest(w, r, parsed.Servers[*req.Server].config())
+		return
+	case "apply":
+	default:
+		writeErr(w, http.StatusNotFound, "unknown import action")
+		return
+	}
+	var added, skipped int
+	if err := d.updateConfig(func(c *config) (err error) {
+		added, skipped, err = applySABImportConfig(c, parsed, req.sabImportOptions)
+		return err
 	}); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":   true,
-		"servers":  len(parsed.Servers),
+		"servers":  added,
+		"skipped":  skipped,
 		"warnings": parsed.Warnings,
 	})
 }
@@ -1394,3 +1412,19 @@ func (d *daemon) handleMetrics(w http.ResponseWriter, r *http.Request) {
 var _ = time.Now
 var _ = os.Stat
 var _ = sql.ErrNoRows
+
+func (d *daemon) handleAPIRebind(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Work    string            `json:"work"`
+		Outputs map[string]string `json:"outputs"`
+	}
+	if err := decodeJSON(r, &req, 64<<10); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := d.rebind(req.Work, req.Outputs); err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"restart_required": true})
+}

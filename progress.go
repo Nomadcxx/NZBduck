@@ -156,6 +156,15 @@ func (r *runtimeTracker) startJob(jobID, attemptID, totalBytes, doneBytes int64)
 	r.samples = r.samples[:0]
 }
 
+func (r *runtimeTracker) setTotal(totalBytes int64) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.activeTotal = totalBytes
+	r.mu.Unlock()
+}
+
 func (r *runtimeTracker) addBytes(n int64) {
 	if r == nil || n <= 0 {
 		return

@@ -36,6 +36,8 @@ type worker struct {
 	reload        func() (*os.File, config)
 	wake          <-chan struct{}
 	watchRejected map[string]int64
+	postDigestsAttempt int64
+	postDigests        map[string][16]byte
 }
 
 // serve downloads one job at a time until ctx ends. It owns the roots and
@@ -112,6 +114,9 @@ func serveManaged(ctx context.Context, db *sql.DB, root, state *os.File, cfg con
 				admitAfter = time.Time{}
 				w.tracker.setLowSpace(time.Time{})
 				err = w.supervise(ctx, j, n)
+				if err == nil && len(j.digests) > 0 {
+					w.postDigestsAttempt, w.postDigests = j.attempt, j.digests
+				}
 				if errors.Is(err, errSpace) {
 					admitAfter = time.Now().Add(spaceRetry)
 					w.tracker.setLowSpace(admitAfter)
@@ -238,9 +243,8 @@ func (w *worker) tidy(active int64) error {
 			w.report(w.post, err)
 			w.post = 0
 			w.tracker.setPostJob(0)
-			if err != nil {
-				w.tidied = time.Time{}
-			}
+			// Reconcile now so a failure retries and a library handoff runs.
+			w.tidied = time.Time{}
 		default:
 			var request string
 			if err := w.db.QueryRow("SELECT request FROM jobs WHERE id=?", w.post).Scan(&request); err != nil {
@@ -285,6 +289,9 @@ func (w *worker) tidy(active int64) error {
 	}
 	ctx, cancel := context.WithCancel(w.ctx)
 	done := make(chan error, 1)
+	if j.attempt == w.postDigestsAttempt {
+		j.digests, w.postDigests, w.postDigestsAttempt = w.postDigests, nil, 0
+	}
 	w.post, w.cancel, w.finished = j.id, cancel, done
 	w.tracker.setPostJob(j.id)
 	go func() { done <- j.process(ctx, w.cfg) }()

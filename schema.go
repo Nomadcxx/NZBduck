@@ -121,6 +121,11 @@ var migrations = []string{
 		created_at INTEGER NOT NULL DEFAULT (unixepoch()), expires_at INTEGER NOT NULL);
 	CREATE TABLE provider_stats(day TEXT NOT NULL, server TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0,
 		missing INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day,server))`,
+
+	// Boot-scoped temporary workspace files skip per-file fdatasync while
+	// keeping power-loss safety: a reboot discards unsynced rows and refetches.
+	`ALTER TABLE files ADD COLUMN boot_id TEXT NOT NULL DEFAULT '';
+	ALTER TABLE attempts ADD COLUMN ram_directory TEXT NOT NULL DEFAULT ''`,
 }
 
 // Each step and its version number commit together. A client of the state

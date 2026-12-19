@@ -218,6 +218,10 @@ func TestAuditAuthSessionsRateLimitAndCSRF(t *testing.T) {
 		{http.MethodPost, "/api/v1/settings/init-root", `{"path":"/tmp"}`},
 		{http.MethodPost, "/api/v1/keys/regenerate", `{"which":"api"}`},
 		{http.MethodPost, "/api/v1/import/sab/preview", `{"content":""}`},
+		{http.MethodPost, "/api/v1/import/sab/test", `{"content":""}`},
+		{http.MethodPost, "/api/v1/import/nzbget/preview", `{"content":""}`},
+		{http.MethodPost, "/api/v1/import/nzbget/test", `{"content":""}`},
+		{http.MethodPost, "/api/v1/import/nzbget/apply", `{"content":""}`},
 		{http.MethodPost, "/api/v1/import/sab/apply", `{"content":""}`},
 	}
 	for _, rt := range mutatingRoutes {

@@ -15,11 +15,12 @@ const defaultPolicy = (): CategoryPolicy => ({
   keep_extras: true,
   keep_archives: false,
   keep_parity: false,
-  warn_days: 7,
+  warn_days: 0,
   warn_bytes: 0,
   expire_days: 0,
   password_hold_hours: 0,
   priority: 0,
+  library: '',
 });
 
 const CATEGORY_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -66,11 +67,14 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
     if (editCat.isNew && !CATEGORY_NAME_RE.test(cleanName)) {
       addErr('cat-name-input', 'Category name must be 1–64 letters, numbers, hyphens, or underscores.');
     }
-    if (editCat.policy.warn_days < 1 || editCat.policy.warn_days > 36500) {
-      addErr('cat-warndays', 'Unclaimed warn age must be between 1 and 36500 days.');
+    if (editCat.policy.warn_days < 0 || editCat.policy.warn_days > 36500) {
+      addErr('cat-warndays', 'Unclaimed warn age must be between 0 (automatic) and 36500 days.');
     }
     if (editCat.policy.expire_days < 0 || editCat.policy.expire_days > 36500) {
       addErr('cat-expire', 'Auto-expiry must be between 0 (off) and 36500 days.');
+    }
+    if (editCat.policy.library && !editCat.policy.library.startsWith('/')) {
+      addErr('cat-library', 'Library folder must be an absolute path.');
     }
     if (editCat.policy.password_hold_hours < 0 || editCat.policy.password_hold_hours > 720) {
       addErr('cat-pwhold', 'Password hold must be between 0 and 720 hours.');
@@ -249,7 +253,14 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                 </span>
                 {c.policy.video_only && <span className="badge badge-sky">Video only (rejects ISO/EXE)</span>}
                 {c.policy.detect_moves && <span className="badge badge-violet">Move claim detection</span>}
-                <span className="badge badge-muted">Warn &gt;= {c.policy.warn_days}d</span>
+                {c.policy.library && (
+                  <span className="badge badge-sky" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', borderRadius: 8 }}>
+                    Moves to library {c.policy.library}
+                  </span>
+                )}
+                <span className="badge badge-muted">
+                  Warn &gt;= {c.policy.warn_days > 0 ? `${c.policy.warn_days}d` : c.policy.detect_moves ? '1h' : '7d'}
+                </span>
                 {c.policy.warn_bytes > 0 && (
                   <span className="badge badge-muted">Warn &gt;= {formatBytes(c.policy.warn_bytes)}</span>
                 )}
@@ -312,6 +323,27 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
               </select>
             </div>
 
+            <div className="field">
+              <label htmlFor="cat-library">Library folder</label>
+              <input
+                id="cat-library"
+                type="text"
+                placeholder="/mnt/AUDIOBOOKS"
+                value={editCat.policy.library}
+                aria-invalid={Boolean(editErrors['cat-library']) || undefined}
+                aria-describedby={editErrors['cat-library'] ? 'cat-library-err' : 'cat-library-help'}
+                onChange={(e) => setEditCat({ ...editCat, policy: { ...editCat.policy, library: e.target.value.trim() } })}
+              />
+              {editErrors['cat-library'] ? (
+                <p id="cat-library-err" className="field-error">{editErrors['cat-library']}</p>
+              ) : (
+                <span id="cat-library-help" className="field-help">
+                  Optional. Each finished job folder with audio moves here under the job name, for Audiobookshelf.
+                  Must share the completion folder's filesystem. Name clashes stay put for review.
+                </span>
+              )}
+            </div>
+
             <fieldset className="field-group">
               <legend>Payload &amp; Cleanup Rules</legend>
               <label className="checkbox-row">
@@ -368,11 +400,11 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
 
             <div className="grid-2">
               <div className="field">
-                <label htmlFor="cat-warndays">Unclaimed warn age (days)</label>
+                <label htmlFor="cat-warndays">Unclaimed warn age (days, 0 = 1h with move detection, else 7d)</label>
                 <input
                   id="cat-warndays"
                   type="number"
-                  min={1}
+                  min={0}
                   max={36500}
                   value={editCat.policy.warn_days}
                   aria-invalid={Boolean(editErrors['cat-warndays']) || undefined}

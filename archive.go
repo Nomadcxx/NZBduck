@@ -20,6 +20,7 @@ type member struct {
 
 func members(list string, rar bool) ([]member, error) {
 	var result []member
+	var split bool
 	var total int64
 	count := 0
 	for _, record := range strings.Split(strings.ReplaceAll(list, "\r\n", "\n"), "\n\n") {
@@ -50,6 +51,10 @@ func members(list string, rar bool) ([]member, error) {
 		if rar {
 			name = fields["Name"]
 			if name == "" {
+				continue
+			}
+			// RAR5 quick-open and recovery records describe the archive, not output files.
+			if fields["Type"] == "Service" && (name == "QO" || name == "RR") {
 				continue
 			}
 			folder = fields["Type"] == "Directory"
@@ -92,11 +97,33 @@ func members(list string, rar bool) ([]member, error) {
 			continue
 		}
 		size, err := strconv.ParseInt(fields["Size"], 10, 64)
-		if err != nil || size < 0 || size > maxExpanded-total {
+		if err != nil || size < 0 {
+			return nil, failure{"archive expansion limit exceeded"}
+		}
+		if rar {
+			// With -v, each volume repeats the full size of a split file.
+			ratio := fields["Ratio"]
+			continuation := ratio == "<->" || ratio == "<--"
+			if continuation != split {
+				return nil, failure{"incomplete RAR volume sequence"}
+			}
+			split = ratio == "-->" || ratio == "<->"
+			if continuation {
+				prev := result[len(result)-1]
+				if prev.name != name || prev.size != size {
+					return nil, failure{"inconsistent RAR volume metadata"}
+				}
+				continue
+			}
+		}
+		if size > maxExpanded-total {
 			return nil, failure{"archive expansion limit exceeded"}
 		}
 		total += size
 		result = append(result, member{name, size, fields["Encrypted"] == "+" || strings.Contains(strings.ToLower(fields["Flags"]), "encrypted")})
+	}
+	if split {
+		return nil, failure{"incomplete RAR volume sequence"}
 	}
 	if len(result) == 0 {
 		return nil, failure{"empty archive"}
@@ -133,7 +160,7 @@ func (p *processing) unpack(files []payload, depth int) ([]payload, error) {
 		list := []string{"l", "-slt", "-ba", "-bd", "--", archive.name}
 		extract := []string{"x", "-so", "-spd", "-bd", "-y", "--", archive.name}
 		if rar {
-			list = []string{"lt", "-cfg-", "-c-", "-@-", archive.name}
+			list = []string{"lt", "-v", "-cfg-", "-c-", "-@-", archive.name}
 			extract = []string{"p", "-inul", "-cfg-", "-@-", archive.name}
 		}
 		var buf bytes.Buffer

@@ -18,7 +18,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const usage = "usage: nzbduck -state DIR [-listen ADDR] (init DOWNLOAD_DIR | bind CATEGORY OUTPUT [STAGE] | add FILE.nzb [CATEGORY] | process | claim ID | password ID | queue | history | disk | fetch [ID] | worker | serve [ADDR] | import-sab FILE.ini [--import-keys] | " +
+const usage = "usage: nzbduck -state DIR [-listen ADDR] (init DOWNLOAD_DIR | bind CATEGORY OUTPUT [STAGE] | add FILE.nzb [CATEGORY] | process | claim ID | password ID | queue | history | disk | fetch [ID] | worker | serve [ADDR] | import-sab FILE.ini [--import-keys] | import-nzbget FILE.conf | " +
 	"discard ID | retry ID | force ID | forget ID | pause ID | resume ID | priority ID -1|0|1)"
 
 func main() {
@@ -57,8 +57,8 @@ func run(state string, args []string, out io.Writer) error {
 		if len(args) != 3 || args[1] == "" || !categoryName.MatchString(args[2]) {
 			return errors.New(usage)
 		}
-	case "import-sab":
-		if len(args) < 2 || len(args) > 3 || args[1] == "" || (len(args) == 3 && args[2] != "--import-keys") {
+	case "import-sab", "import-nzbget":
+		if len(args) < 2 || len(args) > 3 || args[1] == "" || (len(args) == 3 && (args[0] != "import-sab" || args[2] != "--import-keys")) {
 			return errors.New(usage)
 		}
 	case "serve":
@@ -158,12 +158,16 @@ func run(state string, args []string, out io.Writer) error {
 			return busy
 		}
 	}
-	if args[0] == "import-sab" {
+	if args[0] == "import-sab" || args[0] == "import-nzbget" {
 		raw, err := os.ReadFile(args[1])
 		if err != nil {
 			return err
 		}
-		parsed, err := parseSABIni(string(raw))
+		parse := parseSABIni
+		if args[0] == "import-nzbget" {
+			parse = parseNZBGet
+		}
+		parsed, err := parse(string(raw))
 		if err != nil {
 			return err
 		}
@@ -172,7 +176,7 @@ func run(state string, args []string, out io.Writer) error {
 			return err
 		}
 		importKeys := len(args) == 3 && args[2] == "--import-keys"
-		err = applySABImport(dir, &cfg, parsed, sabImportOptions{
+		added, skipped, err := applySABImport(dir, &cfg, parsed, sabImportOptions{
 			ImportServers:    true,
 			ImportCategories: true,
 			ImportAPIKey:     importKeys,
@@ -182,7 +186,7 @@ func run(state string, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "imported %d server(s) and %d category policy entries\n", len(parsed.Servers), len(parsed.Categories))
+		fmt.Fprintf(out, "imported %d server(s), skipped %d already configured, and %d category policy entries\n", added, skipped, len(parsed.Categories))
 		for _, wn := range parsed.Warnings {
 			fmt.Fprintln(out, "note:", wn)
 		}
@@ -315,6 +319,9 @@ func readNZB(path string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, maxNZBSize+1))
 }
 
+const publishedPath = `CASE WHEN pub.published IS NULL THEN '' ELSE
+ coalesce((SELECT value FROM runtime_state WHERE key='published_root/'||pub.attempt),r.path)||'/'||pub.target END`
+
 // The queue holds unfinished jobs. History holds visible failed jobs. Cleanup
 // reports pending disposal from any attempt of the job.
 func listJobs(db *sql.DB, out io.Writer, history bool) error {
@@ -322,13 +329,13 @@ func listJobs(db *sql.DB, out io.Writer, history bool) error {
 	if history {
 		filter = "j.state IN ('failed','completed','claimed') AND NOT j.hidden"
 	}
-	rows, err := db.Query(`SELECT j.id,j.category,CASE WHEN pub.published IS NULL THEN '' ELSE r.path||'/'||pub.target END,
+	rows, err := db.Query(`SELECT j.id,j.category,` + publishedPath + `,
 		j.name,j.state,j.added_at,j.files,j.articles,j.bytes,j.reason,j.priority,j.request,coalesce(a.reserved,0),
 		coalesce(a.destination_reserved,0),coalesce(pub.problem,''),
-		(SELECT count(*) FROM attempts p WHERE p.job=j.id AND `+cleanupPending+`)+coalesce(pub.cleanup!='' AND pub.claimed IS NULL,0),
-		(SELECT coalesce(max(cleanup_error),'') FROM attempts p WHERE p.job=j.id AND `+cleanupPending+`)
+		(SELECT count(*) FROM attempts p WHERE p.job=j.id AND ` + cleanupPending + `)+coalesce(pub.cleanup!='' AND pub.claimed IS NULL,0),
+		(SELECT coalesce(max(cleanup_error),'') FROM attempts p WHERE p.job=j.id AND ` + cleanupPending + `)
 	FROM jobs j LEFT JOIN attempts a ON a.id=j.attempt LEFT JOIN publications pub ON pub.attempt=j.attempt
-	LEFT JOIN roots r ON r.category=j.category AND r.staging=0 WHERE `+filter+" ORDER BY j.id")
+	LEFT JOIN roots r ON r.category=j.category AND r.staging=0 WHERE ` + filter + " ORDER BY j.id")
 	if err != nil {
 		return err
 	}

@@ -153,7 +153,7 @@ export const FirstRunWizard: React.FC<
   {
     initialized: boolean;
     defaultListen: string;
-    onComplete: (a: AuthDone) => void;
+    onComplete: (a: AuthDone, openImport?: boolean) => void;
   } & ThemeControlProps
 > = ({ initialized, defaultListen, onComplete, theme, onToggleTheme }) => {
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -500,6 +500,9 @@ export const FirstRunWizard: React.FC<
               onClick={() => onComplete({ username: done.username, csrf_token: done.csrf_token })}
             >
               Open Dashboard
+            </button>
+            <button type="button" className="btn" onClick={() => onComplete({ username: done.username, csrf_token: done.csrf_token }, true)}>
+              Import from SABnzbd or NZBGet
             </button>
           </div>
         )}

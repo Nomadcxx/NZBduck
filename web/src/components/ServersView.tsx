@@ -51,8 +51,8 @@ function validateServer(draft: EditServer): { fieldErrors: Record<string, string
   if (!addr || !host || !Number.isInteger(port) || port < 1 || port > 65535) {
     add('srv-addr', 'Enter a valid host:port address (for example, news.example.org:563).');
   }
-  if (!Number.isInteger(draft.connections) || draft.connections < 1 || draft.connections > 100) {
-    add('srv-conn', 'Connections must be a whole number between 1 and 100.');
+  if (!Number.isInteger(draft.connections) || draft.connections < 1 || draft.connections > 500) {
+    add('srv-conn', 'Connections must be a whole number between 1 and 500.');
   }
   if (!Number.isInteger(draft.retention) || draft.retention < 0 || draft.retention > 100000) {
     add('srv-ret', 'Retention must be between 0 and 100000 days.');
@@ -64,6 +64,73 @@ function validateServer(draft: EditServer): { fieldErrors: Record<string, string
   return { fieldErrors, list };
 }
 
+type Probe = { ok: boolean; latency_ms: number; error?: string };
+
+export function TestAll({ servers, source, content }: {
+  servers: ServerView[];
+  source?: string;
+  content?: string;
+}) {
+  const [results, setResults] = useState<Probe[]>([]);
+  const [running, setRunning] = useState(false);
+  const controller = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    setResults([]);
+    setRunning(false);
+    return () => controller.current?.abort();
+  }, [servers]);
+
+  const run = async () => {
+    const abort = new AbortController();
+    controller.current = abort;
+    setResults([]);
+    setRunning(true);
+    for (const [index, s] of servers.entries()) {
+      let result: Probe;
+      try {
+        result = await apiFetch<Probe>(source ? `/api/v1/import/${source}/test` : '/api/v1/servers/test', {
+          method: 'POST',
+          signal: abort.signal,
+          body: JSON.stringify(source ? { content, server: index } : {
+            address: s.address, username: s.username, keep_password: s.has_password, plaintext: s.plaintext,
+          }),
+        });
+      } catch (err) {
+        result = { ok: false, latency_ms: 0, error: err instanceof Error ? err.message : 'Test failed' };
+      }
+      if (abort.signal.aborted) return;
+      setResults(previous => [...previous, result]);
+    }
+    setRunning(false);
+  };
+
+  return (
+    <div>
+      <div className="btn-row">
+        <button type="button" className="btn" onClick={running ? () => {
+          controller.current?.abort();
+          setRunning(false);
+        } : run}>
+          {running ? 'Stop tests' : 'Test all'}
+        </button>
+        <span className="field-help">Checks each connection{servers.some(s => !s.enabled) ? ', including disabled servers' : ''}. No settings change.</span>
+      </div>
+      <div role="status">
+        {results.map((result, i) => servers[i] && (
+          <div key={i}>
+            <strong>{servers[i].name || servers[i].address}</strong>{' '}
+            <span className={result.ok ? 'badge badge-green' : 'badge badge-amber'} style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', borderRadius: 8 }}>
+              {result.ok ? 'Connected' : result.error || 'Failed'}
+            </span> {result.latency_ms} ms
+          </div>
+        ))}
+        {running && servers[results.length] && <span>Testing {servers[results.length].address}…</span>}
+      </div>
+    </div>
+  );
+}
+
 export const ServersView: React.FC<Props> = ({ onNotify }) => {
   const [servers, setServers] = useState<EditServer[]>([]);
   const [stats, setStats] = useState<StatsResponse | null>(null);
@@ -72,7 +139,7 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
   const [showPw, setShowPw] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [errorList, setErrorList] = useState<FormFieldError[]>([]);
-  const [testResult, setTestResult] = useState<{ ok: boolean; latency_ms: number; error?: string } | null>(null);
+  const [testResult, setTestResult] = useState<Probe | null>(null);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [removeIdx, setRemoveIdx] = useState<number | null>(null);
@@ -173,7 +240,7 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
     setTesting(true);
     setTestResult(null);
     try {
-      const res = await apiFetch<{ ok: boolean; latency_ms: number; error?: string }>('/api/v1/servers/test', {
+      const res = await apiFetch<Probe>('/api/v1/servers/test', {
         method: 'POST',
         body: JSON.stringify({
           name: s.name.trim(),
@@ -212,6 +279,8 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
         </button>
       </div>
 
+      {servers.length > 0 && <TestAll servers={servers} />}
+
       {stats && (
         <div className="grid-3">
           <div className="stat-card">
@@ -238,7 +307,7 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
       <div className="card">
         {servers.length === 0 ? (
           <div className="empty-state">
-            <div>No Usenet servers configured yet. Add a primary NNTP provider or import from SABnzbd.</div>
+            <div>No Usenet servers configured yet. Add a primary NNTP provider or import from SABnzbd or NZBGet.</div>
             <button
               type="button"
               className="btn btn-primary"
@@ -418,7 +487,7 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
                 id="srv-conn"
                 type="number"
                 min={1}
-                max={100}
+                max={500}
                 value={draft.connections}
                 aria-invalid={Boolean(fieldErrors['srv-conn']) || undefined}
                 aria-describedby={fieldErrors['srv-conn'] ? 'srv-conn-err' : undefined}

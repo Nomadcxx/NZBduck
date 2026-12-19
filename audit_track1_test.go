@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -483,6 +485,86 @@ func TestAuditRunDaemonCleanShutdown(t *testing.T) {
 	var out bytes.Buffer
 	if err := runDaemon(ctx, db, stateDir, statePath, "127.0.0.1:0", &out); err != nil {
 		t.Fatalf("runDaemon failed: %v", err)
+	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// TestDaemonListensOnEveryAddress serves loopback plus a bridge address that
+// is not up yet, as docker0 can be when the user service starts first.
+func TestDaemonListensOnEveryAddress(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(statePath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stateDir, err := openPrivate(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stateDir.Close()
+	db, err := openDB(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrate(db, nil); err != nil {
+		t.Fatal(err)
+	}
+	if validateConfig(config{Floor: 1, Listen: "127.0.0.1:8080,,192.0.2.1:8080"}) == nil {
+		t.Fatal("accepted an empty listen entry")
+	}
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+	addrs := fmt.Sprintf("127.0.0.1:%d, 192.0.2.1:%d", port, port)
+	if err := runDaemon(context.Background(), db, stateDir, statePath, addrs, io.Discard); err == nil {
+		t.Fatal("listened beyond loopback before setup")
+	}
+	cfg, err := loadConfig(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Auth.SetupComplete = true
+	if err := saveConfig(stateDir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var out syncBuffer
+	done := make(chan error, 1)
+	go func() { done <- runDaemon(ctx, db, stateDir, statePath, addrs, &out) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/api?mode=version", port))
+		if err == nil {
+			resp.Body.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil || !strings.Contains(out.String(), fmt.Sprintf("192.0.2.1:%d", port)) {
+		t.Fatalf("listeners %v: %s", err, out.String())
 	}
 }
 

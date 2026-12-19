@@ -72,7 +72,7 @@ Packages include the service and account setup. Use the interactive installer ab
 <details>
 <summary><strong>C · Arch Linux (AUR)</strong></summary>
 
-The [PKGBUILD](packaging/aur/PKGBUILD) targets the first release. Once the AUR package is published, use `yay -S nzbduck` or `paru -S nzbduck`. Until then, use the installer or build from source.
+Install from the AUR with `yay -S nzbduck` or `paru -S nzbduck`, or build from [PKGBUILD](packaging/aur/PKGBUILD).
 
 </details>
 
@@ -107,8 +107,9 @@ Install Bubblewrap, util-linux and coreutils. Add PAR2, UnRAR and 7-Zip for repa
 | --- | --- |
 | Bind | NZBduck locks roots and checks device, inode and marker identity. It uses `openat2` to reject symlinks. |
 | Reserve | Before downloading, the worker checks the safety floor, SQLite headroom and existing commitments on each affected filesystem. |
-| Repair and extract | Bubblewrap restricts what `par2`, `unrar` and `7z` can access. |
-| Publish | `renameat2(RENAME_NOREPLACE)` publishes the completed directory atomically and refuses to replace an existing target. |
+| Stage | Archived jobs that fit in available memory stage temporary parts in a private `/dev/shm` `tmpfs` directory (`ram_cache_bytes` in `config.toml`; omit for automatic sizing, `0` to disable) and extract straight to disk, avoiding SSD write amplification while keeping published outputs synced and power-loss safe. |
+| Repair and extract | Bubblewrap restricts what `par2`, `unrar` and `7z` can access. PAR2 recovery volumes download lazily only when full-file checksums prove repair is needed, and obfuscated uploads with per-article yEnc names or extensionless PAR2 files verify and repair automatically. |
+| Publish | `renameat2(RENAME_NOREPLACE)` publishes the completed directory atomically and refuses to replace an existing target. The folder takes the job name, as in SABnzbd, with `job-ID` for an unsafe name and `.2` on a clash. A lone main file with a random name is renamed after the job. |
 | Import and clean up | Move detection or an explicit claim releases tracked output. NZBduck reports unknown files and leaves them alone. |
 
 ```mermaid
@@ -122,21 +123,33 @@ flowchart LR
   duck -->|/metrics| prometheus["Prometheus"]
 ```
 
-## Moving from SABnzbd
+## Moving from SABnzbd or NZBGet
 
-Use **SAB Import** in the web UI to review settings before applying them. NZBduck imports provider settings and category policies. It leaves SABnzbd directories alone. Bind fresh roots before sending jobs.
+Open **Import settings** in the web UI and upload `sabnzbd.ini` or `nzbget.conf`, or paste its contents. The preview lists providers and categories. **Test all** checks each connection, disabled providers included, and saves nothing. You pick the sections to apply. NZBduck appends providers unless you tick **Replace existing servers**, and skips a provider you already have with the same address and username. It never adopts SABnzbd or NZBGet folders, so bind fresh empty roots before you send jobs.
 
-For a CLI import, give the service account read access to the INI file and stop the service to release the state lock. Append `--import-keys` to reuse the old keys.
+NZBGet has no category priorities, so an NZBGet import keeps the priorities you set. NZBduck decodes SABnzbd's `!!!encoded!!!` passwords and turns on TLS for any provider with a username.
+
+For a CLI import, give the service account read access to the file and stop the service to release the state lock. Append `--import-keys` to a SABnzbd import to reuse its API keys.
 
 ```bash
 sudo systemctl stop nzbduck
 sudo -u nzbduck nzbduck -state /var/lib/nzbduck import-sab /path/to/sabnzbd.ini
+# NZBGet: import-nzbget /path/to/nzbget.conf
 sudo systemctl start nzbduck
 ```
 
 In your client, select **SABnzbd** and point it at NZBduck. Both `/api` and `/sabnzbd/api` work. Give queue and history clients the full `api_key`. Use the add-only `nzb_key` for submissions. Match the category names and completion paths on both sides.
 
 Integration tests cover [Sonarr, Radarr and Prowlarr in Docker](arr_e2e_test.go) and [Plex2Jellyfin watch-folder imports](testdata/p2j_test.go).
+
+### Audiobook libraries
+
+Set **Library folder** on a category such as `audio` to hand finished books to Audiobookshelf, or add `library = "/path/to/AUDIOBOOKS"` under `[category.audio]` in `config.toml`. NZBduck publishes each job to the category's completion root. When the job contains audio, NZBduck moves the whole folder into the library under the job name, minus any `{{password}}` suffix. Audiobookshelf reads the title from that folder name.
+
+- Keep the completion root, its staging folder and the library on one filesystem. Keep the completion root outside the library, and add the library to the systemd drop-in's `ReadWritePaths`.
+- NZBduck drops executables and disc images from these jobs. Covers, NFO and text files stay with the book.
+- The moved folder takes the library's group and its read access for other users, so an `audiobookshelf` service outside your media group can read it.
+- A name clash or a job without audio stays in the completion root marked for review. NZBduck never deletes or overwrites anything in the library.
 
 ## Operations
 
@@ -158,6 +171,10 @@ For manual setup, create private work and staging roots owned by `nzbduck`. Give
 SupplementaryGroups=media
 ReadWritePaths=/srv/nzbduck/work /srv/nzbduck/tv
 ```
+
+To let Docker containers on the same host reach NZBduck, list the bridge address after loopback, for example `listen = "127.0.0.1:8080,172.17.0.1:8080"`. NZBduck binds it even if Docker starts later.
+
+Warnings appear in the web UI, the SAB `warnings` call and `/metrics`. Unclaimed output warns after an hour in a category with move detection (TV and movies by default) and after seven days elsewhere. Set `warn_days` on a category to change that. To have warnings pushed to you, set `notify_url` in `config.toml`. NZBduck POSTs each warning as plain text with `Title` and `Priority` headers once it has lasted ten minutes, so an [ntfy](https://ntfy.sh) topic URL works as it is. The web API never returns this URL.
 
 Run `sudo systemctl daemon-reload && sudo systemctl restart nzbduck` after editing the drop-in. Scrape `/metrics` from localhost or use the full API key as a bearer token for remote Prometheus access.
 

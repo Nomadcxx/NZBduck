@@ -10,9 +10,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 )
@@ -23,16 +25,17 @@ type payload struct {
 	file           *os.File
 	size           int64
 	main           bool
+	parity         bool
 }
 
 type publication struct {
-	attempt, job, at                          int64
-	cat, stage, dir, target, cleanup, problem string
-	files                                     []payload
+	attempt, job, at                                int64
+	cat, name, stage, dir, target, cleanup, problem string
+	files                                           []payload
 }
 
 func publications(db *sql.DB) ([]publication, error) {
-	rows, err := db.Query(`SELECT p.attempt,j.id,j.category,p.stage,p.directory,p.target,coalesce(p.published,0),p.cleanup,p.problem
+	rows, err := db.Query(`SELECT p.attempt,j.id,j.category,j.name,p.stage,p.directory,p.target,coalesce(p.published,0),p.cleanup,p.problem
  FROM publications p JOIN attempts a ON a.id=p.attempt JOIN jobs j ON j.id=a.job WHERE p.claimed IS NULL ORDER BY p.attempt`)
 	if err != nil {
 		return nil, err
@@ -40,7 +43,7 @@ func publications(db *sql.DB) ([]publication, error) {
 	var all []publication
 	for rows.Next() {
 		var p publication
-		if err = rows.Scan(&p.attempt, &p.job, &p.cat, &p.stage, &p.dir, &p.target, &p.at, &p.cleanup, &p.problem); err != nil {
+		if err = rows.Scan(&p.attempt, &p.job, &p.cat, &p.name, &p.stage, &p.dir, &p.target, &p.at, &p.cleanup, &p.problem); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -79,7 +82,14 @@ func (j download) publish(ctx context.Context, files []payload) error {
 	if err != nil {
 		return err
 	}
-	p := publication{job: j.id, attempt: j.attempt, stage: ".publish-" + rand.Text(), target: fmt.Sprintf("job-%d", j.id)}
+	p := publication{job: j.id, attempt: j.attempt, stage: ".publish-" + rand.Text()}
+	if err = j.db.QueryRow("SELECT name FROM jobs WHERE id=?", j.id).Scan(&p.name); err != nil {
+		return err
+	}
+	p.target = outputName(j.id, p.name)
+	if deobfuscate(files, p.name) {
+		appendStageLog(j.db, j.attempt, "Publish", "renamed the obfuscated main file after the job")
+	}
 	if _, err = j.db.Exec("INSERT INTO publications(attempt,stage,target) VALUES(?,?,?)", j.attempt, p.stage, p.target); err != nil {
 		return err
 	}
@@ -170,7 +180,15 @@ func (j download) stageFile(ctx context.Context, dir *os.File, f *payload, gid i
 		return errors.New("source changed before publication")
 	}
 	dest := src
-	if j.dest.stage != nil {
+	crossDev := j.dest.stage != nil
+	if !crossDev {
+		same, err := sameDevice(src, dir)
+		if err != nil {
+			return err
+		}
+		crossDev = !same
+	}
+	if crossDev {
 		dest, err = openChild(dir, ".", unix.O_TMPFILE|unix.O_RDWR, 0600)
 		if err != nil {
 			return err
@@ -306,7 +324,7 @@ func (j download) commitOutput(p publication) error {
 			if suffix > 10000 {
 				return errors.New("too many publication collisions")
 			}
-			p.target = fmt.Sprintf("job-%d.%d", j.id, suffix)
+			p.target = fmt.Sprintf("%s.%d", outputName(j.id, p.name), suffix)
 			if _, err = j.db.Exec("UPDATE publications SET target=? WHERE attempt=?", p.target, j.attempt); err != nil {
 				return err
 			}
@@ -337,10 +355,18 @@ func (j download) commitOutput(p publication) error {
 		if _, err := tx.Exec("UPDATE publications SET published=unixepoch(),problem='' WHERE attempt=?", j.attempt); err != nil {
 			return err
 		}
-		if _, err := tx.Exec("UPDATE jobs SET state='completed',reason='',password='',password_until=NULL,hold_until=NULL WHERE id=?", j.id); err != nil {
+		// The queue uses the encoded estimate. Freeze decoded input bytes
+		// before cleanup drops partial segment records, excluding derived files.
+		decoded := attemptDownloadedBytes(tx, j.attempt)
+		if _, err := tx.Exec("UPDATE jobs SET state='completed',bytes=coalesce(nullif(?,0),bytes),reason='',password='',password_until=NULL,hold_until=NULL WHERE id=?", decoded, j.id); err != nil {
 			return err
 		}
-		_, err := tx.Exec(`UPDATE attempts SET outcome='completed',ended_at=unixepoch(),cleanup_reason='published',reserved=0,destination_reserved=0 WHERE id=?`, j.attempt)
+		var seconds int64
+		if !j.postStarted.IsZero() {
+			seconds = int64(time.Since(j.postStarted).Seconds())
+		}
+		_, err := tx.Exec(`UPDATE attempts SET outcome='completed',ended_at=unixepoch(),cleanup_reason='published',
+			postproc_seconds=postproc_seconds+?,reserved=0,destination_reserved=0 WHERE id=?`, seconds, j.attempt)
 		return err
 	})
 	if err != nil {
@@ -561,13 +587,172 @@ func (p publication) reconcile(db *sql.DB, work *os.File, cfg config) error {
 		return err
 	}
 	rules := cfg.rules(p.cat)
-	if gone && *rules.DetectMoves {
+	if !gone && rules.Library != "" {
+		if err = p.handoff(cfg, work, out, dir, rules.Library); err != nil {
+			return err
+		}
+		gone = true
+	}
+	// A handoff interrupted after its rename resumes here.
+	if gone && (*rules.DetectMoves || rules.Library != "") {
 		return p.reclaim(db, work, d, movedPrimaries)
 	}
 	if rules.ExpireDays > 0 && time.Now().Unix()-p.at >= rules.ExpireDays*86400 {
 		return p.reclaim(db, work, d, "unclaimed output expired")
 	}
 	return nil
+}
+
+// Audiobookshelf's audio types (server/utils/globals.js).
+var audio = regexp.MustCompile(`(?i)\.(m4b|mp3|m4a|flac|opus|ogg|oga|mp4|aac|wma|aiff?|wav|webma?|mka|awb|caf|mpe?g)$`)
+
+// folderName makes one directory name from the job name, since importers
+// such as Plex2Jellyfin and Audiobookshelf read the release from the folder.
+func folderName(job string) (string, bool) {
+	name := strings.Map(func(r rune) rune {
+		if r == '/' || r == '\\' || r == ':' || unicode.IsControl(r) {
+			return '_'
+		}
+		return r
+	}, cleanDisplayTitle(job))
+	name = strings.TrimLeft(name, ".@- ")
+	return name, validName(name)
+}
+
+// outputName publishes under the job name, as SABnzbd and NZBGet do.
+// An unsafe name falls back to job-ID.
+func outputName(id int64, job string) string {
+	if name, ok := folderName(job); ok {
+		return name
+	}
+	return fmt.Sprintf("job-%d", id)
+}
+
+// obfuscated matches a random file stem. Plex2Jellyfin parses one that
+// happens to contain something like s02e29 as a real release.
+// ponytail: any stem without separators counts as random. SABnzbd's
+// is_probably_obfuscated also weighs letter case and digits if this misfires.
+var obfuscated = regexp.MustCompile(`^[A-Za-z0-9]{12,}$`)
+
+// obfuscatedYEnc matches a random per-article yEnc filename token without an
+// extension (used by modern obfuscated Usenet posters).
+var obfuscatedYEnc = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{11,}$`)
+
+// deobfuscate renames a lone main file with a random name after the job, as
+// SABnzbd's deobfuscate_final_filenames does. Files sharing its stem, such as
+// subtitles, follow it. Anything ambiguous keeps its name.
+func deobfuscate(files []payload, job string) bool {
+	name, ok := folderName(job)
+	main := -1
+	for i, f := range files {
+		if f.main && f.size > 0 {
+			if main >= 0 {
+				return false
+			}
+			main = i
+		}
+	}
+	if !ok || main < 0 {
+		return false
+	}
+	stem, _, _ := strings.Cut(files[main].name, ".")
+	if !obfuscated.MatchString(stem) {
+		return false
+	}
+	renamed := make([]string, len(files))
+	taken := map[string]bool{}
+	for i, f := range files {
+		renamed[i] = f.name
+		if rest, ok := strings.CutPrefix(f.name, stem+"."); ok {
+			renamed[i] = name + "." + rest
+		}
+		if taken[renamed[i]] || !validName(renamed[i]) {
+			return false
+		}
+		taken[renamed[i]] = true
+	}
+	for i := range files {
+		files[i].name = renamed[i]
+	}
+	return true
+}
+
+// handoff renames the verified job folder into a populated library. Only an
+// exact manifest with audio moves. A collision or any surprise leaves the
+// folder in the completion root for review, and the library is never cleaned.
+func (p publication) handoff(cfg config, work, out, dir *os.File, library string) error {
+	for _, d := range cfg.roots {
+		for _, r := range []*boundRoot{d.out, d.stage} {
+			if r != nil && (overlaps(r.path, library) || overlaps(library, r.path)) {
+				return errors.New("library overlaps a bound root")
+			}
+		}
+	}
+	if overlaps(work.Name(), library) || overlaps(library, work.Name()) {
+		return errors.New("library overlaps the download root")
+	}
+	name, ok := folderName(p.name)
+	if !ok {
+		return errors.New("job name is not a safe library folder, needs review")
+	}
+	if !slices.ContainsFunc(p.files, func(f payload) bool { return audio.MatchString(f.name) }) {
+		return errors.New("no audio for the library, needs review")
+	}
+	names, err := readNames(dir)
+	if err != nil {
+		return err
+	}
+	if len(names) != len(p.files) {
+		return errors.New("output contents changed, needs review")
+	}
+	fd, err := unix.Openat2(unix.AT_FDCWD, library, &unix.OpenHow{
+		Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return fmt.Errorf("library %s: %w", library, err)
+	}
+	lib := os.NewFile(uintptr(fd), library)
+	defer lib.Close()
+	var st unix.Stat_t
+	if err = unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	// Match the library's group and its read access for others, so a library
+	// service outside the group can read the book without a recursive chmod.
+	for _, f := range p.files {
+		file, err := openChild(dir, f.name, unix.O_RDONLY, 0)
+		if err != nil {
+			return err
+		}
+		actual, _, err := fileIdentity(file)
+		if err == nil && actual != f.identity {
+			err = fmt.Errorf("%s changed, needs review", f.name)
+		}
+		if err == nil {
+			err = errors.Join(file.Chown(-1, int(st.Gid)), file.Chmod(os.FileMode(0660|st.Mode&0004)))
+		}
+		file.Close()
+		if err != nil {
+			return err
+		}
+	}
+	if err = errors.Join(dir.Chown(-1, int(st.Gid)), dir.Chmod(os.FileMode(0770|st.Mode&0005)), dir.Sync()); err != nil {
+		return err
+	}
+	err = unix.Renameat2(int(out.Fd()), p.target, fd, name, unix.RENAME_NOREPLACE)
+	if errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ENOTEMPTY) {
+		return fmt.Errorf("library already has %s, needs review", name)
+	}
+	if errors.Is(err, unix.EXDEV) {
+		return errors.New("library must share the completion root's filesystem")
+	}
+	if err != nil {
+		return err
+	}
+	if err = failpoint("handed-off"); err != nil {
+		return err
+	}
+	return errors.Join(lib.Sync(), out.Sync())
 }
 
 func reconcileOutputs(db *sql.DB, work *os.File, cfg config, active int64) error {
@@ -743,7 +928,7 @@ func (d *diskReport) outputs(db *sql.DB, work, state *os.File, cfg config) error
 						item.Cleanup = "directory changed, needs review"
 					}
 				}
-				if p.at != 0 && (item.Age >= rules.WarnDays*86400 || rules.WarnBytes > 0 && item.Allocated >= rules.WarnBytes) {
+				if p.at != 0 && (item.Age >= rules.warnAfter() || rules.WarnBytes > 0 && item.Allocated >= rules.WarnBytes) {
 					item.Reason = "warning: unclaimed output exceeds threshold"
 				}
 				r.Items = append(r.Items, item)

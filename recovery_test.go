@@ -544,9 +544,10 @@ func TestCrashKeepsSegments(t *testing.T) {
 	if n := e.nntp.fetched(ids[number-1]); n != 1 {
 		t.Fatalf("recorded part %d fetched %d times", number, n)
 	}
-	a, b := e.nntp.fetched(ids[0]), e.nntp.fetched(ids[1])
-	if e.call("fetch") != "1\n" || e.nntp.fetched(ids[0]) != a || e.nntp.fetched(ids[1]) != b || e.nntp.fetched("<c@example>") != 1 {
-		t.Fatalf("restart fetched the finished file again or the second file %d times", e.nntp.fetched("<c@example>"))
+	// The killed run may already have prefetched the second file.
+	a, b, c := e.nntp.fetched(ids[0]), e.nntp.fetched(ids[1]), e.nntp.fetched("<c@example>")
+	if e.call("fetch") != "1\n" || e.nntp.fetched(ids[0]) != a || e.nntp.fetched(ids[1]) != b || e.nntp.fetched("<c@example>") != c+1 {
+		t.Fatalf("restart fetched the finished file again or the second file %d times", e.nntp.fetched("<c@example>")-c)
 	}
 	if e.read(final) != "abcdef" || e.read(filepath.Join(workspace, partName(1))) != "xyz" {
 		t.Fatal("wrong payload")

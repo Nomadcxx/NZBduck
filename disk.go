@@ -12,12 +12,122 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 const marker = ".nzbduck"
+
+// currentBoot identifies the running kernel. Temporary workspace files written
+// without fdatasync carry this ID so same-boot crashes resume from Linux page
+// cache while a reboot discards unsynced rows and refetches cleanly.
+var (
+	bootIDOnce  sync.Once
+	bootIDValue string
+	currentBoot = func() string {
+		bootIDOnce.Do(func() {
+			if data, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
+				bootIDValue = strings.TrimSpace(string(data))
+			}
+		})
+		return bootIDValue
+	}
+)
+
+func bootStale(boot string) bool { return boot != "" && boot != currentBoot() }
+
+var (
+	ramBase       = "/dev/shm"
+	ramCheckTmpfs = true
+)
+
+// openRamRoot opens this installation's private tmpfs staging directory.
+// Returns nil without error when tmpfs staging is unavailable.
+func openRamRoot(db queryer, create bool) (*os.File, error) {
+	if currentBoot() == "" {
+		return nil, nil
+	}
+	var token string
+	if err := db.QueryRow("SELECT token FROM download_root WHERE id=1").Scan(&token); err != nil || token == "" {
+		return nil, nil
+	}
+	if ramCheckTmpfs {
+		var fs unix.Statfs_t
+		if err := unix.Statfs(ramBase, &fs); err != nil || fs.Type != unix.TMPFS_MAGIC {
+			return nil, nil
+		}
+	}
+	prefix := token
+	if len(prefix) > 16 {
+		prefix = prefix[:16]
+	}
+	dirPath := filepath.Join(ramBase, "nzbduck-"+prefix)
+	if create {
+		if err := os.Mkdir(dirPath, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, nil
+		}
+	}
+	dir, err := openPrivate(dirPath)
+	if err != nil {
+		return nil, nil
+	}
+	if ramCheckTmpfs {
+		var fs unix.Statfs_t
+		if err := unix.Fstatfs(int(dir.Fd()), &fs); err != nil || fs.Type != unix.TMPFS_MAGIC {
+			dir.Close()
+			return nil, nil
+		}
+	}
+	return dir, nil
+}
+
+// ramBudget returns the maximum job size eligible for tmpfs staging.
+func ramBudget(ramRoot *os.File, limit *int64) int64 {
+	if ramRoot == nil || (limit != nil && *limit <= 0) {
+		return 0
+	}
+	shmAvail, _, err := capacity(ramRoot)
+	if err != nil || shmAvail <= 0 {
+		return 0
+	}
+	info, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	_, line, ok := strings.Cut(string(info), "MemAvailable:")
+	var kib int64
+	if !ok {
+		return 0
+	}
+	if _, err = fmt.Sscan(line, &kib); err != nil || kib <= 0 {
+		return 0
+	}
+	memAvail := kib << 10
+	if limit != nil {
+		return min(*limit, memAvail/2, shmAvail/2)
+	}
+	if memAvail < 2<<30 {
+		return 0
+	}
+	budget := min(memAvail/4, shmAvail/2, 6<<30)
+	if budget < 64<<20 {
+		return 0
+	}
+	return budget
+}
+
+func sameDevice(a, b *os.File) (bool, error) {
+	var sa, sb unix.Stat_t
+	if err := unix.Fstat(int(a.Fd()), &sa); err != nil {
+		return false, err
+	}
+	if err := unix.Fstat(int(b.Fd()), &sb); err != nil {
+		return false, err
+	}
+	return sa.Dev == sb.Dev, nil
+}
 
 // openPrivate opens a directory that belongs to the current user and that
 // nobody else can read.
@@ -130,6 +240,18 @@ func bindRoot(db *sql.DB, state, path string) error {
 	return linkFile(f, dir, marker)
 }
 
+func writeMarker(dir *os.File, token string) error {
+	f, err := openChild(dir, ".", unix.O_TMPFILE|unix.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err = f.WriteString(token); err != nil {
+		return err
+	}
+	return linkFile(f, dir, marker)
+}
+
 func linkFile(file, dir *os.File, name string) error {
 	if err := file.Sync(); err != nil {
 		return err
@@ -163,7 +285,7 @@ func openRoot(db *sql.DB, state string, lock bool) (*os.File, error) {
 // A long-lived worker pins its original directory even if the configured
 // path is moved or covered by another mount. Check the live path and marker
 // again before starting work or disposing of a recorded payload.
-func checkRoot(db *sql.DB, root *os.File) error {
+func checkRoot(db queryer, root *os.File) error {
 	var identity, token string
 	if err := db.QueryRow("SELECT identity,token FROM download_root WHERE path=?", root.Name()).Scan(&identity, &token); err != nil {
 		return fmt.Errorf("check download root binding: %w", err)
@@ -350,7 +472,7 @@ func checkIntake(tx *sql.Tx, state *os.File, size int64) error {
 // measure checks the current inodes, not sizes cached at download time. It
 // opens only recorded names and never follows unknown entries.
 func (d *diskReport) measure(db *sql.DB, root *os.File) error {
-	rows, err := db.Query(`SELECT a.id, a.job, j.state, a.started_at, a.reserved, j.reason, a.workspace, a.directory,
+	rows, err := db.Query(`SELECT a.id, a.job, j.state, a.started_at, a.reserved, j.reason, a.workspace, a.directory, a.ram_directory,
 		` + cleanupPending + `, a.cleanup_error
 	FROM attempts a JOIN jobs j ON j.id=a.job
 	WHERE a.cleaned_at IS NULL AND (a.directory!='' OR a.reserved>0 OR a.cleanup_reason IS NOT NULL) ORDER BY a.id`)
@@ -358,8 +480,8 @@ func (d *diskReport) measure(db *sql.DB, root *os.File) error {
 		return err
 	}
 	type workspace struct {
-		item            diskItem
-		name, directory string
+		item                          diskItem
+		name, directory, ramDirectory string
 	}
 	var spaces []workspace
 	for rows.Next() {
@@ -367,7 +489,7 @@ func (d *diskReport) measure(db *sql.DB, root *os.File) error {
 		var pending bool
 		var problem string
 		err = rows.Scan(&w.item.Attempt, &w.item.Job, &w.item.State, &w.item.StartedAt, &w.item.Reserved, &w.item.Reason,
-			&w.name, &w.directory, &pending, &problem)
+			&w.name, &w.directory, &w.ramDirectory, &pending, &problem)
 		if err != nil {
 			rows.Close()
 			return err
@@ -386,7 +508,7 @@ func (d *diskReport) measure(db *sql.DB, root *os.File) error {
 	known := map[string]bool{marker: true}
 	for _, w := range spaces {
 		if w.directory != "" {
-			if err = d.measureWorkspace(db, root, &w.item, w.name, w.directory, known); err != nil {
+			if err = d.measureWorkspace(db, root, &w.item, w.name, w.directory, w.ramDirectory, known); err != nil {
 				return err
 			}
 		}
@@ -409,20 +531,21 @@ func (d *diskReport) measure(db *sql.DB, root *os.File) error {
 
 // measureWorkspace marks the workspace and its matching files as known and
 // reports anything else inside it as unknown.
-func (d *diskReport) measureWorkspace(db *sql.DB, root *os.File, item *diskItem, name, directory string, known map[string]bool) error {
+func (d *diskReport) measureWorkspace(db *sql.DB, root *os.File, item *diskItem, name, directory, ramDirectory string, known map[string]bool) error {
 	type owned struct {
 		idx      int
 		identity string
 		complete bool
+		boot     string
 	}
 	var files []owned
-	rows, err := db.Query("SELECT idx,identity,complete FROM files WHERE attempt=? AND disposed_at IS NULL ORDER BY idx", item.Attempt)
+	rows, err := db.Query("SELECT idx,identity,complete,boot_id FROM files WHERE attempt=? AND disposed_at IS NULL ORDER BY idx", item.Attempt)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
 		var f owned
-		if err = rows.Scan(&f.idx, &f.identity, &f.complete); err != nil {
+		if err = rows.Scan(&f.idx, &f.identity, &f.complete, &f.boot); err != nil {
 			rows.Close()
 			return err
 		}
@@ -443,22 +566,47 @@ func (d *diskReport) measureWorkspace(db *sql.DB, root *os.File, item *diskItem,
 		return nil
 	}
 	defer dir.Close()
+	var ramRoot, ramDir *os.File
+	if ramDirectory != "" {
+		ramRoot, _ = openRamRoot(db, false)
+		if ramRoot != nil {
+			defer ramRoot.Close()
+			ramDir, _, _ = openOwned(ramRoot, name, ramDirectory, true)
+			if ramDir != nil {
+				defer ramDir.Close()
+			}
+		}
+	}
 	known[found] = true
 	inside := map[string]bool{}
 	for _, f := range files {
 		var file *os.File
 		var part string
 		present := false
-		for _, name := range fileNames(f.idx, f.complete) {
-			var exists bool
-			file, part, exists = openOwned(dir, name, f.identity, false)
-			present = present || exists
-			if file != nil {
-				break
+		stale := bootStale(f.boot)
+		expected := f.identity
+		names := fileNames(f.idx, f.complete)
+		if stale {
+			expected = inode(f.identity)
+			names = fileNames(f.idx, false)
+		}
+		inRAM := f.idx < derivedBase && ramDirectory != ""
+		target := dir
+		if inRAM {
+			target = ramDir
+		}
+		if target != nil {
+			for _, name := range names {
+				var exists bool
+				file, part, exists = openOwned(target, name, expected, false)
+				present = present || exists
+				if file != nil {
+					break
+				}
 			}
 		}
 		if file == nil {
-			if present || !removed {
+			if present || (!removed && !stale) {
 				d.Unresolved++
 			}
 			continue
@@ -468,7 +616,9 @@ func (d *diskReport) measureWorkspace(db *sql.DB, root *os.File, item *diskItem,
 		if err != nil {
 			return err
 		}
-		inside[part] = true
+		if !inRAM {
+			inside[part] = true
+		}
 		item.Allocated += allocated
 		d.seen[inode(identity)] = true
 	}

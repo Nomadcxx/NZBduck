@@ -60,10 +60,14 @@ func toolProblems() []string {
 	return problems
 }
 
+const writebackChunk = 16 << 20
+
 type limitedOutput struct {
-	w    io.Writer
-	left int64
-	err  error
+	w       io.Writer
+	left    int64
+	written int64
+	synced  int64
+	err     error
 }
 
 func (o *limitedOutput) Write(data []byte) (int, error) {
@@ -73,7 +77,12 @@ func (o *limitedOutput) Write(data []byte) (int, error) {
 	}
 	n, err := o.w.Write(data)
 	o.left -= int64(n)
-	if _, file := o.w.(*os.File); file && err == nil {
+	o.written += int64(n)
+	if f, ok := o.w.(*os.File); ok && err == nil {
+		if o.written-o.synced >= writebackChunk {
+			_ = unix.SyncFileRange(int(f.Fd()), o.synced, o.written-o.synced, unix.SYNC_FILE_RANGE_WRITE)
+			o.synced = o.written
+		}
 		err = failpoint("extracting-member")
 	}
 	o.err = err
@@ -129,7 +138,24 @@ func (p *processing) tool(binary string, args []string, files []payload, input s
 	cmd.Env = []string{"LANG=C", "PATH=/usr/bin:/bin"}
 	cmd.ExtraFiles = fds
 	cmd.Stdin = strings.NewReader(input)
-	cmd.Stdout = output
+	var pipe io.ReadCloser
+	var streamOut *limitedOutput
+	if o, ok := output.(*limitedOutput); ok {
+		if _, isFile := o.w.(*os.File); isFile {
+			streamOut = o
+		}
+	}
+	if streamOut != nil {
+		var err error
+		if pipe, err = cmd.StdoutPipe(); err != nil {
+			return nil, -1, err
+		}
+		if f, ok := pipe.(*os.File); ok {
+			_, _ = unix.FcntlInt(f.Fd(), unix.F_SETPIPE_SZ, 1<<20)
+		}
+	} else {
+		cmd.Stdout = output
+	}
 	var diagnostic bytes.Buffer
 	cmd.Stderr = &limitedOutput{w: &diagnostic, left: 64 << 10}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
@@ -138,9 +164,23 @@ func (p *processing) tool(binary string, args []string, files []payload, input s
 	if err := cmd.Start(); err != nil {
 		return nil, -1, err
 	}
+	var copyDone chan struct{}
+	if pipe != nil {
+		copyDone = make(chan struct{})
+		go func() {
+			defer close(copyDone)
+			buf := make([]byte, 256<<10)
+			if _, err := io.CopyBuffer(streamOut, pipe, buf); err != nil {
+				cmd.Cancel()
+			}
+		}()
+	}
 	hook := failpoint("tool-started")
 	if hook != nil {
 		cmd.Cancel()
+	}
+	if copyDone != nil {
+		<-copyDone
 	}
 	err := cmd.Wait()
 	if hook != nil {

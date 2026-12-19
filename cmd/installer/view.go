@@ -97,7 +97,7 @@ func (m *model) summary() string {
 		}
 	}
 	if m.sab != "" {
-		fmt.Fprintf(&b, "Import settings from %s (may replace server settings)\n", m.sab)
+		fmt.Fprintf(&b, "Import settings from %s (append providers and import categories)\n", m.sab)
 	}
 	if !m.configured {
 		fmt.Fprintln(&b, "First listen", m.listen)
@@ -152,7 +152,7 @@ func (m *model) screen() (title, body, help string) {
 		help = "Tab/↑/↓ field    Enter continue    Esc back    Ctrl+C quit"
 	case stepSystemService:
 		title = "Service   /   nzbduck:nzbduck"
-		lines = append(lines, "Use an existing group for shared completion directories.", "Set a password before enabling LAN access in the web UI.", "Optional SAB import reads settings as nzbduck. No directory adoption.", "")
+		lines = append(lines, "Use an existing group for shared completion directories.", "Set a password before enabling LAN access in the web UI.", "Optional SABnzbd (.ini) or NZBGet (.conf) import as nzbduck. Paths stay unchanged.", "")
 		help = "Tab/↑/↓ field    Space toggle    Enter review    Esc back"
 	case stepUninstallConfirm:
 		title = "Uninstall   /   " + m.original

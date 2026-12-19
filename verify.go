@@ -1,20 +1,286 @@
 package main
 
 import (
+	"context"
 	"crypto/md5"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-func (p *processing) digest(f payload) ([16]byte, error) {
+func digestFile(ctx context.Context, f payload, buf []byte) ([16]byte, error) {
 	h := md5.New() // PAR2 FileDesc specifies MD5.
-	_, err := io.CopyN(h, checkedReader{p.ctx, io.NewSectionReader(f.file, 0, f.size)}, f.size)
+	n, err := io.CopyBuffer(h, checkedReader{ctx, io.NewSectionReader(f.file, 0, f.size)}, buf)
+	if err == nil && n != f.size {
+		err = io.ErrUnexpectedEOF
+	}
 	return [16]byte(h.Sum(nil)), err
+}
+
+func (p *processing) digest(f payload) ([16]byte, error) {
+	return digestFile(p.ctx, f, make([]byte, 128<<10))
+}
+
+func hasPAR2Magic(f *os.File, size int64) bool {
+	if size < 64 || f == nil {
+		return false
+	}
+	var magic [8]byte
+	_, err := f.ReadAt(magic[:], 0)
+	return err == nil && string(magic[:]) == "PAR2\x00PKT"
+}
+
+func isPAR2Content(f payload) ([16]byte, bool) {
+	var id [16]byte
+	if f.size < 64 || f.file == nil {
+		return id, false
+	}
+	var header [64]byte
+	if _, err := f.file.ReadAt(header[:], 0); err != nil || string(header[:8]) != "PAR2\x00PKT" {
+		return id, false
+	}
+	return [16]byte(header[32:48]), true
+}
+
+// digestPayloads hashes non-PAR2 inputs whose sizes match a PAR2 set, reusing
+// cached digests only when the verified file identity is identical.
+func digestPayloads(ctx context.Context, files []payload, sizes map[int64]bool, cached map[string][16]byte) ([][16]byte, error) {
+	sums := make([][16]byte, len(files))
+	var todo []int
+	for i, f := range files {
+		if f.parity || strings.HasSuffix(strings.ToLower(f.name), ".par2") || !sizes[f.size] {
+			continue
+		}
+		if cached != nil && f.identity != "" {
+			if sum, ok := cached[f.identity]; ok {
+				sums[i] = sum
+				continue
+			}
+		}
+		todo = append(todo, i)
+	}
+	if len(todo) == 0 {
+		return sums, nil
+	}
+	workers := min(4, max(1, runtime.GOMAXPROCS(0)), len(todo))
+	if workers == 1 {
+		buf := make([]byte, 128<<10)
+		for _, i := range todo {
+			var err error
+			if sums[i], err = digestFile(ctx, files[i], buf); err != nil {
+				return nil, err
+			}
+		}
+		return sums, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan int, len(todo))
+	for _, i := range todo {
+		jobs <- i
+	}
+	close(jobs)
+	var firstErr error
+	var errOnce sync.Once
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			buf := make([]byte, 128<<10)
+			for i := range jobs {
+				sum, err := digestFile(ctx, files[i], buf)
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+				sums[i] = sum
+			}
+		})
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return sums, nil
+}
+
+func (p *processing) digestAll(sizes map[int64]bool) ([][16]byte, error) {
+	return digestPayloads(p.ctx, p.inputs, sizes, p.digests)
+}
+
+// deferParity marks clearly-named PAR2 recovery volumes to skip until payload
+// files prove whether repair is needed. Never defers when keeping parity,
+// without a destination, without a separate PAR2 index, or when a volume is
+// already on disk from a prior run.
+func deferParity(n *nzb, parts []*part, keepParity, hasDest bool) []bool {
+	if !hasDest || keepParity {
+		return nil
+	}
+	hasIndex := false
+	for _, f := range n.Files {
+		name := subjectName(f.Subject)
+		if strings.HasSuffix(strings.ToLower(name), ".par2") && !volumeName.MatchString(name) {
+			hasIndex = true
+			break
+		}
+	}
+	if !hasIndex {
+		return nil
+	}
+	deferred := make([]bool, len(n.Files))
+	count := 0
+	for i, f := range n.Files {
+		if parts[i].complete || parts[i].file != nil {
+			continue
+		}
+		if volumeName.MatchString(subjectName(f.Subject)) {
+			deferred[i] = true
+			count++
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	return deferred
+}
+
+// parityUnneeded reports whether every downloaded PAR2 index parses cleanly
+// and every file it describes matches a completed downloaded file by size and
+// full-file MD5. Any uncertainty returns false so recovery volumes are fetched.
+func (j download) parityUnneeded(ctx context.Context, dir *os.File, parts []*part) (bool, error) {
+	if dir == nil {
+		return false, nil
+	}
+	at := time.Now()
+	defer func() {
+		if j.timing != nil {
+			j.timing.parityCheck += time.Since(at)
+		}
+	}()
+	var indexes []*part
+	for _, p := range parts {
+		if p.file != nil && !p.complete {
+			return false, nil
+		}
+		if !p.complete {
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(p.name), ".par2") && !volumeName.MatchString(p.name) {
+			indexes = append(indexes, p)
+		}
+	}
+	if len(indexes) == 0 {
+		return false, nil
+	}
+	type set struct {
+		expected map[string]par2File
+		byHash   map[[16]byte][]string
+	}
+	sets := make([]set, 0, len(indexes))
+	sizes := map[int64]bool{}
+	for _, idx := range indexes {
+		if !validName(idx.name) || idx.size > maxArticle {
+			return false, nil
+		}
+		f, err := openChild(dir, partName(idx.idx), unix.O_RDONLY, 0)
+		if err != nil {
+			return false, err
+		}
+		actual, _, err := fileIdentity(f)
+		if err == nil && actual != idx.identity {
+			err = errors.New("downloaded file changed before parity check")
+		}
+		data := make([]byte, idx.size)
+		if err == nil {
+			_, err = f.ReadAt(data, 0)
+		}
+		f.Close()
+		if err != nil {
+			return false, err
+		}
+		_, descs, _, err := parsePAR2(data)
+		if err != nil || len(descs) > maxEntries {
+			return false, nil
+		}
+		s := set{expected: make(map[string]par2File, len(descs)), byHash: make(map[[16]byte][]string, len(descs))}
+		for _, desc := range descs {
+			if !validName(desc.name) || desc.name == "inputs" || strings.HasSuffix(strings.ToLower(desc.name), ".par2") {
+				return false, nil
+			}
+			if _, ok := s.expected[desc.name]; ok {
+				return false, nil
+			}
+			s.expected[desc.name] = desc
+			s.byHash[desc.digest] = append(s.byHash[desc.digest], desc.name)
+			sizes[desc.size] = true
+		}
+		sets = append(sets, s)
+	}
+	var candidates []payload
+	defer func() {
+		for _, c := range candidates {
+			c.file.Close()
+		}
+	}()
+	for _, p := range parts {
+		if !p.complete || strings.HasSuffix(strings.ToLower(p.name), ".par2") || !sizes[p.size] {
+			continue
+		}
+		if !validName(p.name) {
+			return false, nil
+		}
+		f, err := openChild(dir, partName(p.idx), unix.O_RDONLY, 0)
+		if err != nil {
+			return false, err
+		}
+		actual, _, err := fileIdentity(f)
+		if err != nil || actual != p.identity {
+			f.Close()
+			if err != nil {
+				return false, err
+			}
+			return false, errors.New("downloaded file changed before parity check")
+		}
+		candidates = append(candidates, payload{name: p.name, identity: actual, file: f, size: p.size})
+	}
+	sums, err := digestPayloads(ctx, candidates, sizes, j.digests)
+	if err != nil {
+		return false, err
+	}
+	if j.digests != nil {
+		for i, c := range candidates {
+			j.digests[c.identity] = sums[i]
+		}
+	}
+	for _, s := range sets {
+		for i, c := range candidates {
+			matched := ""
+			for _, name := range s.byHash[sums[i]] {
+				if desc, ok := s.expected[name]; ok && desc.size == c.size {
+					matched = name
+					if name == c.name {
+						break
+					}
+				}
+			}
+			if matched != "" {
+				delete(s.expected, matched)
+			}
+		}
+		if len(s.expected) != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (p *processing) verify() error {
@@ -25,12 +291,33 @@ func (p *processing) verify() error {
 		}
 	}
 	if len(indexes) == 0 {
+		// Posters may obfuscate each volume independently. Use the packet
+		// set ID to select one index, then require full parsing and par2.
+		var set [16]byte
+		var index payload
 		for _, f := range p.inputs {
-			if volumeName.MatchString(f.name) {
+			vol := volumeName.MatchString(f.name)
+			id, par2 := isPAR2Content(f)
+			if !vol && !par2 {
+				continue
+			}
+			if !par2 {
 				return errors.New("missing PAR2 index, verification unresolved")
 			}
+			if index.file != nil && id != set {
+				return errors.New("multiple PAR2 sets without indexes, verification unresolved")
+			}
+			if index.file == nil || index.partial || !f.partial && f.size < index.size {
+				index, set = f, id
+			}
 		}
-		return nil
+		if index.file == nil {
+			return nil
+		}
+		if index.partial {
+			return errors.New("missing PAR2 index, verification unresolved")
+		}
+		return p.verifySet(index)
 	}
 	for _, index := range indexes {
 		if err := p.verifySet(index); err != nil {
@@ -69,26 +356,48 @@ func (p *processing) verifySet(index payload) error {
 		byHash[desc.digest] = append(byHash[desc.digest], desc.name)
 		sizes[desc.size] = true
 	}
+	indexSet, _ := isPAR2Content(index)
+	for i := range p.inputs {
+		if !p.inputs[i].parity {
+			if strings.HasSuffix(strings.ToLower(p.inputs[i].name), ".par2") {
+				p.inputs[i].parity = true
+			} else if _, ok := isPAR2Content(p.inputs[i]); ok {
+				p.inputs[i].parity = true
+			}
+		}
+	}
 	var mounted []payload
 	var extras []string
 	var keep []payload
 
 	// Match intact obfuscated inputs by size and whole-file digest. Damaged
 	// members are read-only extra sources, never in-place repair targets.
+	sums, err := p.digestAll(sizes)
+	if err != nil {
+		return err
+	}
+	indexName := index.name
 	for i, f := range p.inputs {
-		if strings.HasSuffix(strings.ToLower(f.name), ".par2") {
-			mounted = append(mounted, f)
+		if f.parity {
 			keep = append(keep, f)
+			if !strings.HasSuffix(strings.ToLower(f.name), ".par2") {
+				mountName := fmt.Sprintf("inputs/par2-%08d.par2", i)
+				if f.identity == index.identity && f.name == index.name {
+					indexName = mountName
+				} else if id, ok := isPAR2Content(f); ok && id == indexSet {
+					extras = append(extras, mountName)
+				} else {
+					continue
+				}
+				f.name = mountName
+			}
+			mounted = append(mounted, f)
 			continue
 		}
 		matched := ""
 		if sizes[f.size] {
-			sum, err := p.digest(f)
-			if err != nil {
-				return err
-			}
-			for _, name := range byHash[sum] {
-				if expected[name].size == f.size {
+			for _, name := range byHash[sums[i]] {
+				if desc, ok := expected[name]; ok && desc.size == f.size {
 					matched = name
 					if name == f.name {
 						break
@@ -111,7 +420,7 @@ func (p *processing) verifySet(index payload) error {
 		extras = append(extras, f.name)
 		mounted = append(mounted, f)
 	}
-	args := append([]string{"v", "-q", "-q", "-m128", "-t2", "-B/work", "--", index.name}, extras...)
+	args := append([]string{"v", "-q", "-q", "-m128", "-t2", "-B/work", "--", indexName}, extras...)
 	tool := findTool("par2cmdline-turbo", "par2", "par2cmdline")
 	_, code, err := p.tool(tool, args, mounted, "", io.Discard, 0)
 	if err != nil {

@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -63,12 +65,17 @@ type config struct {
 	Precheck           bool  `toml:"precheck"`
 	// RateLimit caps download speed in bytes per second. Zero means none.
 	RateLimit          int64          `toml:"rate_limit_bytes"`
+	// RAMCacheBytes caps tmpfs staging for archived downloads. Nil auto-sizes; 0 disables.
+	RAMCacheBytes      *int64         `toml:"ram_cache_bytes,omitempty"`
 	FailureCap         *int           `toml:"failure_cap,omitempty"`
 	FailureWindowHours *int           `toml:"failure_window_hours,omitempty"`
 	NZBRetentionDays   *int           `toml:"nzb_retention_days,omitempty"`
 	WatchDir           string         `toml:"watch_dir,omitempty"`
 	WatchCategory      string         `toml:"watch_category,omitempty"`
 	AllowPrivateURLs   []string       `toml:"allow_private_urls,omitempty"`
+	// NotifyURL receives each lasting warning as a plain-text POST. It may
+	// carry a token, so the API never returns it.
+	NotifyURL          string         `toml:"notify_url,omitempty"`
 	Auth               authConfig     `toml:"auth,omitempty"`
 	Servers            []serverConfig `toml:"server,omitempty"`
 }
@@ -101,8 +108,18 @@ func (cfg config) listenAddr() string {
 	return defaultListen
 }
 
+// listenAddrs splits a comma-separated listen setting, such as loopback plus a
+// Docker bridge address for containers on this host.
+func (cfg config) listenAddrs() []string {
+	addrs := strings.Split(cfg.listenAddr(), ",")
+	for i := range addrs {
+		addrs[i] = strings.TrimSpace(addrs[i])
+	}
+	return addrs
+}
+
 func validateConfig(cfg config) error {
-	if cfg.Floor <= 0 || cfg.RateLimit < 0 {
+	if cfg.Floor <= 0 || cfg.RateLimit < 0 || (cfg.RAMCacheBytes != nil && *cfg.RAMCacheBytes < 0) {
 		return errors.New("invalid config.toml (check keys, positive floor_bytes and rate_limit_bytes of 0 or more)")
 	}
 	if cfg.FailureCap != nil && (*cfg.FailureCap < 0 || *cfg.FailureCap > 100) {
@@ -117,8 +134,8 @@ func validateConfig(cfg config) error {
 	if cfg.WatchCategory != "" && !categoryName.MatchString(cfg.WatchCategory) {
 		return errors.New("invalid watch_category")
 	}
-	if cfg.Listen != "" {
-		host, port, err := net.SplitHostPort(cfg.Listen)
+	for _, addr := range cfg.listenAddrs() {
+		host, port, err := net.SplitHostPort(addr)
 		p, e := strconv.ParseUint(port, 10, 16)
 		if err != nil || e != nil || (host != "" && strings.ContainsAny(host, "\r\n\x00")) || p > 65535 {
 			return errors.New("invalid listen address")
@@ -129,19 +146,30 @@ func validateConfig(cfg config) error {
 			return errors.New("invalid allow_private_urls entry")
 		}
 	}
+	if cfg.NotifyURL != "" {
+		if u, err := url.Parse(cfg.NotifyURL); err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
+			return errors.New("notify_url must be an http or https URL")
+		}
+	}
 	for name, p := range cfg.Categories {
 		if !categoryName.MatchString(name) || p.WarnDays < 0 || p.WarnDays > 36500 || p.ExpireDays < 0 || p.ExpireDays > 36500 ||
 			p.WarnBytes < 0 || p.PasswordHours < 0 || p.PasswordHours > 720 || p.Priority < -1 || p.Priority > 1 {
 			return errors.New("invalid category policy")
 		}
+		if p.Library != "" && (!filepath.IsAbs(p.Library) || filepath.Clean(p.Library) != p.Library || strings.ContainsAny(p.Library, "\r\n\x00")) {
+			return errors.New("category library must be a clean absolute path")
+		}
 	}
 	return nil
 }
 
+// maxConnections matches what large provider plans allow; SABnzbd setups use 200.
+const maxConnections = 500
+
 func validateServer(i int, s serverConfig) error {
 	host, port, err := net.SplitHostPort(s.Address)
 	p, e := strconv.ParseUint(port, 10, 16)
-	if err != nil || host == "" || e != nil || p == 0 || s.Connections < 0 || s.Connections > 100 ||
+	if err != nil || host == "" || e != nil || p == 0 || s.Connections < 0 || s.Connections > maxConnections ||
 		s.Retention < 0 || s.Retention > 100000 ||
 		strings.ContainsAny(s.Name+s.Username+s.Password, "\r\n\x00") || (s.Username == "") != (s.Password == "") {
 		return fmt.Errorf("invalid server %d in config.toml", i+1)
@@ -191,6 +219,9 @@ func saveConfig(state *os.File, cfg config) error {
 	var buf bytes.Buffer
 	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
 		return err
+	}
+	if buf.Len() > 1<<20 {
+		return errors.New("config.toml exceeds 1 MiB")
 	}
 	tmpName := ".config.toml." + rand.Text()
 	f, err := openChild(state, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)

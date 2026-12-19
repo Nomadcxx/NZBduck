@@ -103,16 +103,16 @@ func reconcile(db *sql.DB, root *os.File, post int64) error {
 // problem, which stays visible on the attempt until a later run confirms
 // disposal, separately from a database error.
 func dispose(db *sql.DB, root *os.File, attempt int64) (problem, err error) {
-	var workspace, directory, reason string
-	err = db.QueryRow("SELECT workspace,directory,cleanup_reason FROM attempts WHERE id=? AND "+cleanupPending,
-		attempt).Scan(&workspace, &directory, &reason)
+	var workspace, directory, ramDirectory, reason string
+	err = db.QueryRow("SELECT workspace,directory,ram_directory,cleanup_reason FROM attempts WHERE id=? AND "+cleanupPending,
+		attempt).Scan(&workspace, &directory, &ramDirectory, &reason)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if problem = cleanup(db, root, attempt, workspace, directory, reason); problem != nil {
+	if problem = cleanup(db, root, attempt, workspace, directory, ramDirectory, reason); problem != nil {
 		_, err = db.Exec("UPDATE attempts SET cleanup_error=? WHERE id=?", problem.Error(), attempt)
 		return problem, err
 	}
@@ -140,12 +140,35 @@ func dispose(db *sql.DB, root *os.File, attempt int64) (problem, err error) {
 // journaled before the next, so a restart resumes at the first unconfirmed
 // one, including a file left in quarantine. An attempt that never recorded
 // its directory owns nothing on disk.
-func cleanup(db *sql.DB, root *os.File, attempt int64, workspace, directory, reason string) error {
+func cleanup(db *sql.DB, root *os.File, attempt int64, workspace, directory, ramDirectory, reason string) error {
 	if directory == "" {
 		return nil
 	}
 	if err := checkRoot(db, root); err != nil {
 		return err
+	}
+	var ramRoot, ramDir *os.File
+	if ramDirectory != "" {
+		ramRoot, _ = openRamRoot(db, false)
+		if ramRoot != nil {
+			defer ramRoot.Close()
+			rd, err := openChild(ramRoot, workspace, unix.O_DIRECTORY, 0)
+			if err == nil {
+				actual, idErr := dirIdentity(rd)
+				if idErr != nil || actual != ramDirectory {
+					rd.Close()
+					return errors.New("RAM workspace replaced")
+				}
+				ramDir = rd
+				defer func() {
+					if ramDir != nil {
+						ramDir.Close()
+					}
+				}()
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
 	}
 	dir, err := openChild(root, workspace, unix.O_DIRECTORY, 0)
 	if errors.Is(err, os.ErrNotExist) {
@@ -174,8 +197,9 @@ func cleanup(db *sql.DB, root *os.File, attempt int64, workspace, directory, rea
 			var identity string
 			var size int64
 			var complete bool
-			err = db.QueryRow(`SELECT idx,identity,size,complete FROM files WHERE attempt=? AND idx>? AND disposed_at IS NULL
-				ORDER BY idx LIMIT 1`, attempt, i).Scan(&i, &identity, &size, &complete)
+			var boot string
+			err = db.QueryRow(`SELECT idx,identity,size,complete,boot_id FROM files WHERE attempt=? AND idx>? AND disposed_at IS NULL
+				ORDER BY idx LIMIT 1`, attempt, i).Scan(&i, &identity, &size, &complete, &boot)
 			if err == sql.ErrNoRows {
 				break
 			}
@@ -184,14 +208,30 @@ func cleanup(db *sql.DB, root *os.File, attempt int64, workspace, directory, rea
 			}
 			// Journal the name that held the file, or the first if neither does.
 			names := fileNames(i, complete)
+			expected := identity
+			stale := bootStale(boot)
+			if stale {
+				names = fileNames(i, false)
+				expected = inode(identity)
+			}
+			target := dir
+			if i < derivedBase && ramDirectory != "" {
+				target = ramDir
+			}
 			held := names[0]
-			for _, name := range names {
-				if present(dir, name) {
-					held = name
+			if target != nil {
+				for _, name := range names {
+					if present(target, name) {
+						held = name
+					}
+					if err = removeOwned(target, name, expected, false); err != nil {
+						return err
+					}
 				}
-				if err = removeOwned(dir, name, identity, false); err != nil {
-					return err
-				}
+			} else if !stale && (ramRoot == nil || !present(ramRoot, workspace)) {
+				// Missing tmpfs workspace on the same boot with unconfirmed files.
+				// If the files were already removed we still fail safely unless stale.
+				return errors.New("RAM workspace missing with pending files")
 			}
 			if err = recordDisposal(db, attempt, i, path.Join(workspace, held), size, reason); err != nil {
 				return err
@@ -203,6 +243,25 @@ func cleanup(db *sql.DB, root *os.File, attempt int64, workspace, directory, rea
 			}
 			return errors.New("workspace contains unknown files")
 		}
+	}
+	if ramDir != nil {
+		if _, err = ramDir.Readdirnames(1); err != io.EOF {
+			if err != nil {
+				return err
+			}
+			return errors.New("RAM workspace contains unknown files")
+		}
+		ramDir.Close()
+		ramDir = nil
+		if err = removeOwned(ramRoot, workspace, ramDirectory, true); err != nil {
+			return err
+		}
+		_ = os.Remove(ramRoot.Name())
+	} else if ramRoot != nil && ramDirectory != "" {
+		if err = removeOwned(ramRoot, workspace, ramDirectory, true); err != nil {
+			return err
+		}
+		_ = os.Remove(ramRoot.Name())
 	}
 	return removeOwned(root, workspace, directory, true)
 }

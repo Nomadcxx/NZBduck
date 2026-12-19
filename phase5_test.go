@@ -333,7 +333,7 @@ func TestDaemonDiskFilledByOtherProcess(t *testing.T) {
 	e.must(fill(4 << 20))
 	e.eventually("worker auto-resumes and publishes", func() bool {
 		items, err := d.listHistory("tv", "completed", false, nil)
-		return err == nil && len(items) == 1 && e.read(filepath.Join(tvOut, "job-"+fmt.Sprint(items[0].ID), "SpaceShow.S01E01.mkv")) == "video-after-space-returns"
+		return err == nil && len(items) == 1 && e.read(filepath.Join(tvOut, "SpaceShow.S01E01", "SpaceShow.S01E01.mkv")) == "video-after-space-returns"
 	})
 }
 

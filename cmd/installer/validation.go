@@ -22,7 +22,7 @@ const (
 )
 
 var categories = []string{"default", "tv", "movies"}
-var fields = []string{"State", "Work", "Default", "Default stage", "TV", "TV stage", "Movies", "Movies stage", "Media group", "First listen", "SAB .ini", "Enable systemd"}
+var fields = []string{"State", "Work", "Default", "Default stage", "TV", "TV stage", "Movies", "Movies stage", "Media group", "First listen", ".ini or .conf", "Enable systemd"}
 
 const (
 	groupIndex  = 8
@@ -157,7 +157,7 @@ func (p plan) validateService() error {
 			return err
 		}
 		if info, err := os.Lstat(p.sab); err != nil || !info.Mode().IsRegular() {
-			return errors.New("choose an existing regular SAB .ini file")
+			return errors.New("choose an existing regular SABnzbd .ini or NZBGet .conf file")
 		}
 	}
 	if p.system && !exists("/run/systemd/system") {

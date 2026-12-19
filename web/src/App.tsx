@@ -22,7 +22,7 @@ import {
   APIKeysView,
   GeneralSettingsView,
   LogsView,
-  SABImportWizardView,
+  ImportWizardView,
 } from './components/SettingsView';
 import {
   IconAlert,
@@ -210,7 +210,8 @@ export const App: React.FC = () => {
         defaultListen={auth.listen}
         theme={theme}
         onToggleTheme={toggleTheme}
-        onComplete={(a) => {
+        onComplete={(a, openImport) => {
+          if (openImport) navigate('import');
           setAuth({ ...auth, setup_complete: true, authenticated: true, username: a.username, csrf_token: a.csrf_token });
         }}
       />
@@ -307,7 +308,7 @@ export const App: React.FC = () => {
 
           <div className="nav-section">Operations</div>
           {navItem('logs', 'Logs', <IconTerminal />)}
-          {navItem('import', 'SAB Import', <IconImport />)}
+          {navItem('import', 'Import settings', <IconImport />)}
         </nav>
 
         <div className="sidebar-footer">
@@ -419,7 +420,7 @@ export const App: React.FC = () => {
           {tab === 'keys' && <APIKeysView onNotify={notify} />}
           {tab === 'logs' && <LogsView onNotify={notify} />}
           {tab === 'import' && (
-            <SABImportWizardView onNotify={notify} onApplied={refreshCore} />
+            <ImportWizardView onNotify={notify} onApplied={refreshCore} />
           )}
         </main>
       </div>

@@ -211,6 +211,8 @@ type mockNNTP struct {
 	// drop closes the connection partway through the second file's body.
 	// misplace makes the first file's second part overlap its first.
 	drop, misplace atomic.Bool
+	// hang leaves STAT unanswered until the client drops the connection.
+	hang atomic.Bool
 	// posts serves articles that tests add by message ID, with brackets.
 	// gone answers 430 for the IDs it holds.
 	posts, gone sync.Map
@@ -219,7 +221,9 @@ type mockNNTP struct {
 	// progress.
 	stagger      atomic.Int64
 	active, peak atomic.Int32
-	fetches      sync.Map // "<id>" → *atomic.Int32 BODY commands
+	// delay holds every posted part's BODY reply this long.
+	delay   atomic.Int64
+	fetches sync.Map // "<id>" → *atomic.Int32 BODY commands
 }
 
 // fetched counts the BODY commands for id, given with brackets.
@@ -287,6 +291,10 @@ func (m *mockNNTP) handle(conn net.Conn) {
 		}
 		_, gone := m.gone.Load(id)
 		if cmd == "STAT" {
+			if m.hang.Load() {
+				io.Copy(io.Discard, conn)
+				return
+			}
 			if m.missing.Load() || gone {
 				fmt.Fprint(conn, "430 missing\r\n")
 			} else {
@@ -309,7 +317,7 @@ func (m *mockNNTP) handle(conn net.Conn) {
 			now := m.active.Add(1)
 			for peak := m.peak.Load(); now > peak && !m.peak.CompareAndSwap(peak, now); peak = m.peak.Load() {
 			}
-			time.Sleep(time.Duration(m.stagger.Load() * int64(post.after)))
+			time.Sleep(time.Duration(m.stagger.Load()*int64(post.after) + m.delay.Load()))
 			m.active.Add(-1)
 			// Escape every byte that is not alphanumeric once encoded.
 			var encoded []byte
@@ -488,6 +496,51 @@ func TestPrecheckSwitch(t *testing.T) {
 	}
 	if h := e.list("history"); len(h) != 0 {
 		t.Fatalf("history %+v", h)
+	}
+}
+
+func TestPrecheckTimeout(t *testing.T) {
+	old := attemptTimeout
+	attemptTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { attemptTimeout = old })
+	e := newEnv(t)
+	e.nntp.hang.Store(true)
+	// Unanswered STATs leave the articles unchecked. The job downloads
+	// instead of holding.
+	if e.call("fetch") != "1\n" || e.nntp.bodies.Load() == 0 {
+		t.Fatalf("job %+v after %d bodies", e.job(1), e.nntp.bodies.Load())
+	}
+	var log string
+	e.must(e.db().QueryRow("SELECT stage_log FROM attempts WHERE id=1").Scan(&log))
+	if !strings.Contains(log, "skipped: NNTP pre-check incomplete") {
+		t.Fatalf("stage log %s", log)
+	}
+}
+
+func TestFetchAhead(t *testing.T) {
+	e := newEnv(t)
+	e.call("discard", "1")
+	m := e.nntp
+	e.must(os.WriteFile(filepath.Join(e.state, "config.toml"), fmt.Appendf(nil, "floor_bytes=%d\n[[server]]\naddress=%q\nplaintext=true\nconnections=4\n", 1<<20, m.addr), 0600))
+	m.delay.Store(int64(50 * time.Millisecond))
+	var files []string
+	for i := range 4 {
+		files = append(files, m.post(fmt.Sprintf("part%d.bin", i), []byte("data"), 4))
+	}
+	e.must(os.WriteFile(e.nzb, []byte("<nzb>"+strings.Join(files, "")+"</nzb>"), 0600))
+	id := strings.TrimSpace(e.call("add", e.nzb))
+	if e.call("fetch", id) != id+"\n" {
+		t.Fatal("fetch did not finish")
+	}
+	// Each file has one article, so only fetching ahead of the file being
+	// written keeps more than one connection busy.
+	if p := m.peak.Load(); p < 2 {
+		t.Fatalf("peak %d concurrent articles", p)
+	}
+	for i := range 4 {
+		if e.read(filepath.Join(e.root, "attempt-2", partName(i))) != "data" {
+			t.Fatalf("file %d not written", i+1)
+		}
 	}
 }
 

@@ -51,7 +51,7 @@ func parsePAR2(data []byte) (int64, []par2File, int64, error) {
 	var slice uint64
 	var ids [][16]byte
 	var recovery int64
-	found := false
+	var mainPacket []byte
 	for len(data) > 0 {
 		if len(data) < 64 || string(data[:8]) != "PAR2\x00PKT" {
 			return 0, nil, 0, errors.New("not a PAR2 packet")
@@ -68,10 +68,14 @@ func parsePAR2(data []byte) (int64, []par2File, int64, error) {
 		body := p[64:]
 		switch string(p[48:64]) {
 		case "PAR 2.0\x00Main\x00\x00\x00\x00":
-			if found || len(body) < 12 || md5.Sum(body) != [16]byte(p[32:48]) {
+			// Recovery volumes repeat identical metadata between slices.
+			if bytes.Equal(mainPacket, p) {
+				continue
+			}
+			if mainPacket != nil || len(body) < 12 || md5.Sum(body) != [16]byte(p[32:48]) {
 				return 0, nil, 0, errors.New("bad PAR2 main packet")
 			}
-			found, set, slice = true, [16]byte(p[32:48]), binary.LittleEndian.Uint64(body)
+			mainPacket, set, slice = p, [16]byte(p[32:48]), binary.LittleEndian.Uint64(body)
 			count := binary.LittleEndian.Uint32(body[8:])
 			if uint64(len(body)-12) < 16*uint64(count) {
 				return 0, nil, 0, errors.New("bad PAR2 main packet")
@@ -83,12 +87,17 @@ func parsePAR2(data []byte) (int64, []par2File, int64, error) {
 			if len(body) < 56 {
 				return 0, nil, 0, errors.New("bad PAR2 file description")
 			}
-			descs[[16]byte(body)] = desc{[16]byte(body[16:32]), [16]byte(p[32:48]), string(bytes.TrimRight(body[56:], "\x00")), binary.LittleEndian.Uint64(body[48:])}
+			d := desc{[16]byte(body[16:32]), [16]byte(p[32:48]), string(bytes.TrimRight(body[56:], "\x00")), binary.LittleEndian.Uint64(body[48:])}
+			id := [16]byte(body)
+			if prev, ok := descs[id]; ok && prev != d {
+				return 0, nil, 0, errors.New("conflicting PAR2 file descriptions")
+			}
+			descs[id] = d
 		case "PAR 2.0\x00RecvSlic":
 			recovery++
 		}
 	}
-	if !found || slice == 0 || slice%4 != 0 || slice > math.MaxInt64/2 || len(ids) == 0 {
+	if mainPacket == nil || slice == 0 || slice%4 != 0 || slice > math.MaxInt64/2 || len(ids) == 0 {
 		return 0, nil, 0, errors.New("PAR2 index lacks a usable main packet")
 	}
 	files := make([]par2File, 0, len(ids))
@@ -267,7 +276,7 @@ func damaged(ctx context.Context, c *nntppool.Client, segments []segment, size, 
 	if size > count*maxArticle {
 		return 0, false
 	}
-	m, _, err := article(ctx, c, segments[pick])
+	m, _, err := article(ctx, c, segments[pick], nil, nil)
 	if err != nil || m.FileSize != size {
 		return 0, false
 	}
@@ -302,7 +311,7 @@ func fetchFile(ctx context.Context, c *nntppool.Client, segments []segment, miss
 		if missing[s.ID] {
 			return nil, errCoverage
 		}
-		m, part, err := article(ctx, c, s)
+		m, part, err := article(ctx, c, s, nil, nil)
 		if err != nil {
 			return nil, err
 		}

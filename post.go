@@ -30,6 +30,7 @@ type processing struct {
 	download
 	ctx      context.Context
 	dir      *os.File
+	ramDir   *os.File
 	policy   policy
 	password string
 	inputs   []payload
@@ -68,15 +69,24 @@ func supplyPassword(db *sql.DB, arg string, input io.Reader) error {
 func validPassword(pw string) bool { return len(pw) <= 1024 && !strings.ContainsAny(pw, "\x00\r\n") }
 
 func (p *processing) load() error {
-	var workspace, identity, name string
+	var workspace, identity, ramDirectory, name string
 	var data []byte
-	err := p.db.QueryRow(`SELECT a.workspace,a.directory,j.password,j.name,j.nzb FROM jobs j JOIN attempts a ON a.id=j.attempt WHERE j.id=?`, p.id).Scan(&workspace, &identity, &p.password, &name, &data)
+	err := p.db.QueryRow(`SELECT a.workspace,a.directory,a.ram_directory,j.password,j.name,j.nzb FROM jobs j JOIN attempts a ON a.id=j.attempt WHERE j.id=?`, p.id).Scan(&workspace, &identity, &ramDirectory, &p.password, &name, &data)
 	if err != nil {
 		return err
 	}
 	p.dir, err = locate(p.root, workspace, identity)
 	if err != nil || p.dir == nil {
 		return errors.New("workspace unavailable or replaced")
+	}
+	if ramDirectory != "" {
+		if ramRoot, _ := openRamRoot(p.db, false); ramRoot != nil {
+			defer ramRoot.Close()
+			p.ramDir, err = locate(ramRoot, workspace, ramDirectory)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	if p.password == "" {
 		n, err := parseNZB(data)
@@ -121,30 +131,83 @@ func (p *processing) load() error {
 			return err
 		}
 	}
-	rows, err := p.db.Query("SELECT idx,name,identity,size,complete FROM files WHERE attempt=? AND idx<? AND disposed_at IS NULL ORDER BY idx", p.attempt, derivedBase)
+	type row struct {
+		idx      int
+		name     string
+		identity string
+		size     int64
+		complete bool
+		boot     string
+	}
+	rows, err := p.db.Query("SELECT idx,name,identity,size,complete,boot_id FROM files WHERE attempt=? AND idx<? AND disposed_at IS NULL ORDER BY idx", p.attempt, derivedBase)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	var recorded []row
 	for rows.Next() {
-		var f payload
-		var idx int
-		var complete bool
-		if err = rows.Scan(&idx, &f.name, &f.identity, &f.size, &complete); err != nil {
+		var r row
+		if err = rows.Scan(&r.idx, &r.name, &r.identity, &r.size, &r.complete, &r.boot); err != nil {
+			rows.Close()
 			return err
 		}
+		recorded = append(recorded, r)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	stale := false
+	staleTarget := p.dir
+	if ramDirectory != "" {
+		staleTarget = p.ramDir
+	}
+	for _, r := range recorded {
+		if bootStale(r.boot) {
+			stale = true
+			if staleTarget != nil {
+				for _, name := range fileNames(r.idx, false) {
+					if err = removeOwned(staleTarget, name, inode(r.identity), false); err != nil {
+						return err
+					}
+				}
+			}
+			if err = inTx(p.db, func(tx *sql.Tx) error {
+				if _, err := tx.Exec("DELETE FROM files WHERE attempt=? AND idx=?", p.attempt, r.idx); err != nil {
+					return err
+				}
+				_, err := tx.Exec("DELETE FROM segments WHERE attempt=? AND idx=?", p.attempt, r.idx)
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	if stale {
+		if ramDirectory != "" {
+			_, _ = p.db.Exec("UPDATE attempts SET ram_directory='' WHERE id=?", p.attempt)
+		}
+		return errRebootedInputs
+	}
+	inputDir := p.dir
+	if ramDirectory != "" {
+		if p.ramDir == nil {
+			return errors.New("RAM workspace unavailable or replaced")
+		}
+		inputDir = p.ramDir
+	}
+	for _, r := range recorded {
 		if len(p.inputs) >= maxEntries {
 			return failure{"file count limit exceeded"}
 		}
-		if !validName(f.name) {
+		if !validName(r.name) {
 			return failure{"unsafe yEnc filename"}
 		}
-		f.partial = !complete
-		part := partName(idx)
-		if !complete {
-			part = partialName(idx)
+		f := payload{partial: !r.complete, name: r.name, identity: r.identity, size: r.size}
+		part := partName(r.idx)
+		if !r.complete {
+			part = partialName(r.idx)
 		}
-		f.file, err = openChild(p.dir, part, unix.O_RDONLY, 0)
+		f.file, err = openChild(inputDir, part, unix.O_RDONLY, 0)
 		if err != nil {
 			return err
 		}
@@ -156,7 +219,7 @@ func (p *processing) load() error {
 		f.identity = actual
 		p.inputs = append(p.inputs, f)
 	}
-	return rows.Err()
+	return nil
 }
 
 func (p *processing) close() {
@@ -165,6 +228,9 @@ func (p *processing) close() {
 	}
 	if p.dir != nil {
 		p.dir.Close()
+	}
+	if p.ramDir != nil {
+		p.ramDir.Close()
 	}
 }
 
@@ -221,7 +287,10 @@ func (p *processing) store(name string, size int64, stage string, write func(*os
 	if _, err = p.db.Exec(`INSERT OR REPLACE INTO files(attempt,idx,name,identity,size,complete) VALUES(?,?,?,?,?,1)`, p.attempt, idx, name, f.identity, size); err != nil {
 		return f, err
 	}
-	if err = linkFile(f.file, p.dir, partName(idx)); err != nil {
+	if err = unix.Linkat(int(f.file.Fd()), "", int(p.dir.Fd()), partName(idx), unix.AT_EMPTY_PATH); err != nil {
+		return f, fmt.Errorf("link %s: %w", partName(idx), err)
+	}
+	if err = p.dir.Sync(); err != nil {
 		return f, err
 	}
 	// O_TMPFILE descriptors retain an anonymous /proc name after linkat.
@@ -249,10 +318,15 @@ func (p *processing) classify(files []payload) ([]payload, error) {
 	mains := 0
 	for _, f := range files {
 		v := video.MatchString(f.name)
-		parity := strings.HasSuffix(strings.ToLower(f.name), ".par2")
+		parity := f.parity || strings.HasSuffix(strings.ToLower(f.name), ".par2")
 		archive := archiveName.MatchString(f.name)
-		if *p.policy.VideoOnly && unsafeMedia.MatchString(f.name) {
-			return nil, failure{"category rejects executable or disc image"}
+		if unsafeMedia.MatchString(f.name) {
+			if *p.policy.VideoOnly {
+				return nil, failure{"category rejects executable or disc image"}
+			}
+			if p.policy.Library != "" {
+				continue
+			}
 		}
 		if parity && f.partial {
 			continue
@@ -275,7 +349,7 @@ func (p *processing) classify(files []payload) ([]payload, error) {
 	}
 	if mains == 0 && !*p.policy.VideoOnly {
 		for i, f := range kept {
-			if !archiveName.MatchString(f.name) && !strings.HasSuffix(strings.ToLower(f.name), ".par2") && f.size > 0 {
+			if !archiveName.MatchString(f.name) && !f.parity && !strings.HasSuffix(strings.ToLower(f.name), ".par2") && f.size > 0 {
 				kept[i].main = true
 				mains++
 			}
@@ -302,23 +376,25 @@ func (p *processing) run() error {
 	if _, _, err = p.dest.dirs(p.root); err != nil {
 		return err
 	}
+	at := time.Now()
 	if err = p.verify(); err != nil {
 		return err
 	}
-	appendStageLog(p.db, p.attempt, "Verify", "PAR2 verification complete")
+	appendStageLog(p.db, p.attempt, "Verify", fmt.Sprintf("PAR2 verification complete in %d ms", time.Since(at).Milliseconds()))
 	for _, f := range p.inputs {
-		if f.partial && !volumeName.MatchString(f.name) {
+		if f.partial && !volumeName.MatchString(f.name) && !f.parity {
 			return errors.New("unverified partial not covered by PAR2")
 		}
-		if !archiveName.MatchString(f.name) && !strings.HasSuffix(strings.ToLower(f.name), ".par2") {
+		if !archiveName.MatchString(f.name) && !f.parity && !strings.HasSuffix(strings.ToLower(f.name), ".par2") {
 			p.copyBytes = capped(p.copyBytes, p.round(f.size))
 		}
 	}
+	at = time.Now()
 	files, err := p.unpack(p.inputs, 0)
 	if err != nil {
 		return err
 	}
-	appendStageLog(p.db, p.attempt, "Extract", fmt.Sprintf("prepared %d files", len(files)))
+	appendStageLog(p.db, p.attempt, "Extract", fmt.Sprintf("prepared %d files in %d ms", len(files), time.Since(at).Milliseconds()))
 	files, err = p.classify(files)
 	if err != nil {
 		return err
@@ -326,25 +402,30 @@ func (p *processing) run() error {
 	if err = checkRoot(p.db, p.root); err != nil {
 		return err
 	}
+	at = time.Now()
 	if err = p.publish(p.ctx, files); err != nil {
 		return err
 	}
-	appendStageLog(p.db, p.attempt, "Publish", fmt.Sprintf("published %d files to %s", len(files), p.cat))
+	appendStageLog(p.db, p.attempt, "Publish", fmt.Sprintf("published %d files to %s in %d ms", len(files), p.cat, time.Since(at).Milliseconds()))
 	return nil
 }
 
-var errPassword = errors.New("encrypted archive needs a usable password")
+var (
+	errPassword       = errors.New("encrypted archive needs a usable password")
+	errRebootedInputs = errors.New("unsynced downloaded files discarded after reboot")
+)
 
 func (j download) process(ctx context.Context, cfg config) error {
-	started := time.Now()
+	j.postStarted = time.Now()
 	p := processing{download: j, ctx: ctx, policy: cfg.rules(j.cat)}
 	err := p.run()
 	p.close()
-	if secs := int64(time.Since(started).Seconds()); secs > 0 {
-		_, _ = j.db.Exec("UPDATE attempts SET postproc_seconds=postproc_seconds+? WHERE id=?", secs, j.attempt)
-	}
 	if err == nil {
 		return nil
+	}
+	// A failure after the publication commit is already accounted for.
+	if secs := int64(time.Since(j.postStarted).Seconds()); secs > 0 {
+		_, _ = j.db.Exec("UPDATE attempts SET postproc_seconds=postproc_seconds+? WHERE id=? AND outcome!='completed'", secs, j.attempt)
 	}
 	var state string
 	if e := j.db.QueryRow("SELECT state FROM jobs WHERE id=?", j.id).Scan(&state); e != nil {
@@ -352,6 +433,10 @@ func (j download) process(ctx context.Context, cfg config) error {
 	}
 	if state == "completed" || state == "publishing" {
 		return err
+	}
+	if errors.Is(err, errRebootedInputs) {
+		appendStageLog(j.db, j.attempt, "PostProcess", "re-downloading unsynced files after reboot")
+		return j.transition("waiting", 0, "re-downloading unsynced files after reboot")
 	}
 	if errors.Is(err, errPassword) {
 		if p.policy.PasswordHours > 0 {

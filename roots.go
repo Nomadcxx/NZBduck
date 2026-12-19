@@ -2,13 +2,16 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -26,6 +29,9 @@ type policy struct {
 	ExpireDays    int64 `toml:"expire_days" json:"expire_days"`
 	PasswordHours int64 `toml:"password_hold_hours" json:"password_hold_hours"`
 	Priority      int   `toml:"priority,omitempty" json:"priority"`
+	// Library is a populated folder, such as an Audiobookshelf library, that
+	// receives each verified job folder by rename. NZBduck never cleans it.
+	Library string `toml:"library,omitempty" json:"library"`
 }
 
 var categoryName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
@@ -42,10 +48,20 @@ func (cfg config) rules(cat string) policy {
 	if p.KeepExtras == nil {
 		p.KeepExtras = new(!media)
 	}
-	if p.WarnDays == 0 {
-		p.WarnDays = 7
-	}
 	return p
+}
+
+// warnAfter is how many seconds output may sit unclaimed before a warning.
+// An importer claims a move-detecting category within minutes, so that waits
+// an hour. Call it on rules output.
+func (p policy) warnAfter() int64 {
+	switch {
+	case p.WarnDays > 0:
+		return p.WarnDays * 86400
+	case *p.DetectMoves:
+		return 3600
+	}
+	return 7 * 86400
 }
 
 type boundRoot struct {
@@ -244,15 +260,7 @@ func bindCategory(db *sql.DB, state string, work *os.File, cat string, paths []s
 	}
 	for i := range pending {
 		r := &pending[i]
-		f, err := openChild(r.dir, ".", unix.O_TMPFILE|unix.O_RDWR, 0600)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		if _, err = f.WriteString(r.token); err != nil {
-			return err
-		}
-		if err = linkFile(f, r.dir, marker); err != nil {
+		if err = writeMarker(r.dir, r.token); err != nil {
 			return err
 		}
 	}
@@ -310,4 +318,150 @@ func (j download) destinationSpace(tx *sql.Tx, need int64) error {
 		d.Floor = capped(d.Floor, min(d.Floor/10, 64<<20))
 	}
 	return d.check(need)
+}
+
+// rebind moves an idle installation as a unit. Leave every old descriptor
+// pinned until restart. checkRoot stops the worker on the stale binding.
+func (d *daemon) rebind(work string, outputs map[string]string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.root == nil || len(outputs) != len(d.boundRoots) {
+		return errors.New("supply a replacement for the work root and every completion root")
+	}
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = checkRoot(tx, d.root); err != nil {
+		return err
+	}
+	if getRuntimeState(tx, "paused") != "1" || getRuntimeState(tx, "pause_until") != "0" {
+		return errors.New("pause the queue without a timer before rebinding")
+	}
+	var busy bool
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM jobs WHERE state NOT IN ('failed','discarded','claimed'))
+		OR EXISTS(SELECT 1 FROM attempts WHERE reserved!=0 OR destination_reserved!=0
+			OR (cleaned_at IS NULL AND (workspace!='' OR directory!='' OR cleanup_reason IS NOT NULL)))
+		OR EXISTS(SELECT 1 FROM files WHERE disposed_at IS NULL)
+		OR EXISTS(SELECT 1 FROM publications WHERE claimed IS NULL)
+		OR EXISTS(SELECT 1 FROM roots WHERE staging OR NOT ready)`).Scan(&busy)
+	if err != nil {
+		return err
+	}
+	snap := d.tracker.snapshot()
+	if busy || snap.ActiveJob != 0 || snap.PostJob != 0 {
+		return errors.New("finish all jobs, claims and cleanup before rebinding unstaged roots")
+	}
+
+	var seed string
+	if err = tx.QueryRow("SELECT token FROM download_root").Scan(&seed); err != nil {
+		return err
+	}
+	old := []*os.File{d.root}
+	used := []string{d.statePath, d.root.Name(), d.cfg.WatchDir}
+	for _, p := range d.cfg.Categories {
+		used = append(used, p.Library)
+	}
+	for cat, dest := range d.boundRoots {
+		if outputs[cat] == "" || dest.stage != nil || dest.out == nil {
+			return errors.New("replace every completion root without staging")
+		}
+		dir, err := dest.out.open()
+		if err != nil {
+			return err
+		}
+		old = append(old, dir)
+		used = append(used, dir.Name())
+	}
+	for _, dir := range old {
+		names, err := readNames(dir)
+		if err != nil || len(names) != 1 || names[0] != marker {
+			return errors.New("old roots must contain only their original marker")
+		}
+	}
+
+	// Preserve historical storage paths without changing the schema or the
+	// manifest's relative target names. A second move keeps the first path.
+	if _, err = tx.Exec(`INSERT OR IGNORE INTO runtime_state(key,value)
+		SELECT 'published_root/'||p.attempt,r.path FROM publications p
+		JOIN attempts a ON a.id=p.attempt JOIN jobs j ON j.id=a.job
+		JOIN roots r ON r.category=j.category AND r.staging=0 WHERE p.claimed IS NOT NULL`); err != nil {
+		return err
+	}
+	var pending []*boundRoot
+	var dev string
+	for _, cat := range append([]string{""}, slices.Sorted(maps.Keys(outputs))...) {
+		path := work
+		if cat != "" {
+			path = outputs[cat]
+		}
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return errors.New("supply clean absolute root paths")
+		}
+		for _, other := range used {
+			if other != "" && (overlaps(other, path) || overlaps(path, other)) {
+				return errors.New("roots overlap")
+			}
+		}
+		used = append(used, path)
+		dir, err := openDirectory(path, cat != "")
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		if err = unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			return err
+		}
+		id, err := dirIdentity(dir)
+		if err != nil {
+			return err
+		}
+		disk, _, _ := strings.Cut(id, ":")
+		if cat == "" {
+			dev = disk
+		} else if dev != disk {
+			return errors.New("all replacement roots must share a filesystem")
+		}
+		// A crash rolls back SQLite. Only a marker written for this exact
+		// source, role, path and inode can finish the interrupted move.
+		token := fmt.Sprintf("%x", sha256.Sum256([]byte(seed+"\x00"+cat+"\x00"+id+"\x00"+path)))
+		names, err := dir.Readdirnames(2)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if len(names) > 0 && (len(names) != 1 || names[0] != marker || checkBinding(dir, id, token) != nil) {
+			return errors.New("replacement roots must be empty")
+		}
+		pending = append(pending, &boundRoot{dir: dir, path: path, shared: cat != "", identity: id, token: token})
+		if cat == "" {
+			_, err = tx.Exec("UPDATE download_root SET path=?,identity=?,token=?", path, id, token)
+		} else {
+			_, err = tx.Exec("UPDATE roots SET path=?,identity=?,token=?,device=? WHERE category=? AND staging=0", path, id, token, dev, cat)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err = failpoint("rebind-intent"); err != nil {
+		return err
+	}
+	for _, r := range pending {
+		if checkBinding(r.dir, r.identity, r.token) != nil {
+			if err = writeMarker(r.dir, r.token); err != nil {
+				return err
+			}
+			if err = failpoint("rebind-marker"); err != nil {
+				return err
+			}
+		}
+		if _, err = r.open(); err != nil {
+			return err
+		}
+		names, err := readNames(r.dir)
+		if err != nil || len(names) != 1 || names[0] != marker {
+			return errors.New("replacement root changed during rebind")
+		}
+	}
+	return tx.Commit()
 }

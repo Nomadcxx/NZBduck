@@ -165,8 +165,12 @@ func (p plan) configureStorage() error {
 		return command("", "runuser", append(cmd, args...)...)
 	}
 	if p.sab != "" {
-		if err = run("import-sab", p.sab); err != nil {
-			return fmt.Errorf("import SAB as nzbduck (check read access): %w", err)
+		cmd := "import-sab"
+		if strings.EqualFold(filepath.Ext(p.sab), ".conf") {
+			cmd = "import-nzbget"
+		}
+		if err = run(cmd, p.sab); err != nil {
+			return fmt.Errorf("import settings as nzbduck (check read access): %w", err)
 		}
 	}
 	if p.paths[1] != "" {

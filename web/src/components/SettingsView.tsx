@@ -3,12 +3,13 @@ import {
   apiFetch,
   formatTimestamp,
   LogEntry,
-  SABImportPreview,
+  ImportPreview,
   setCSRFToken,
   SettingsView as SettingsData,
 } from '../api';
 import { IconAlert, IconCheck, IconCopy, IconPause, IconPlay, IconRefresh } from '../icons';
 import { ConfirmDialog, ErrorSummary, FormFieldError } from './Modal';
+import { TestAll } from './ServersView';
 
 interface NotifyProps {
   onNotify: (msg: string, isError?: boolean) => void;
@@ -69,11 +70,14 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
     if (!Number.isFinite(rateNum) || rateNum < 0) {
       add('set-rate', 'Global speed limit must be 0 (unlimited) or a positive MiB/s value.');
     }
-    const listenTrim = data.listen.trim();
-    const colon = listenTrim.lastIndexOf(':');
-    const port = colon >= 0 ? Number(listenTrim.slice(colon + 1)) : NaN;
-    if (!listenTrim || colon < 0 || !Number.isInteger(port) || port < 1 || port > 65535) {
-      add('set-listen', 'HTTP listen address must include a valid port (for example, 127.0.0.1:8080).');
+    const badListen = data.listen.split(',').some((entry) => {
+      const addr = entry.trim();
+      const colon = addr.lastIndexOf(':');
+      const port = colon >= 0 ? Number(addr.slice(colon + 1)) : NaN;
+      return !addr || colon < 0 || !Number.isInteger(port) || port < 1 || port > 65535;
+    });
+    if (badListen) {
+      add('set-listen', 'Each HTTP listen address must include a valid port (for example, 127.0.0.1:8080).');
     }
     if (data.failure_cap < 0 || data.failure_cap > 100) {
       add('set-cap', 'Repeat-failure cap must be between 0 and 100.');
@@ -297,7 +301,7 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
             {fieldErrors['set-listen'] ? (
               <p id="set-listen-err" className="field-error">{fieldErrors['set-listen']}</p>
             ) : (
-              <span id="set-listen-help" className="field-help">Default loopback 127.0.0.1:8080; restart service to apply changes.</span>
+              <span id="set-listen-help" className="field-help">Default loopback 127.0.0.1:8080. Separate several addresses with commas, such as 127.0.0.1:8080,172.17.0.1:8080 for Docker containers on this host. Restart to apply.</span>
             )}
           </div>
         </div>
@@ -789,9 +793,12 @@ export const LogsView: React.FC<NotifyProps> = ({ onNotify }) => {
   );
 };
 
-export const SABImportWizardView: React.FC<NotifyProps & { onApplied: () => void }> = ({ onNotify, onApplied }) => {
+export const ImportWizardView: React.FC<NotifyProps & { onApplied: () => void }> = ({ onNotify, onApplied }) => {
+  const [source, setSource] = useState('sab');
+  const [file, setFile] = useState<File | null>(null);
+  const filename = source === 'sab' ? 'sabnzbd.ini' : 'nzbget.conf';
   const [content, setContent] = useState('');
-  const [preview, setPreview] = useState<SABImportPreview | null>(null);
+  const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [importServers, setImportServers] = useState(true);
   const [replaceServers, setReplaceServers] = useState(false);
   const [importCategories, setImportCategories] = useState(true);
@@ -801,22 +808,32 @@ export const SABImportWizardView: React.FC<NotifyProps & { onApplied: () => void
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const onFile = async (f: File | null) => {
-    if (!f) return;
-    setContent(await f.text());
+  const reset = () => {
+    setFile(null);
+    setContent('');
     setPreview(null);
+    setReplaceServers(false);
+    setImportApiKey(false);
+    setImportNzbKey(false);
+    setConfirmOverwrite(false);
   };
 
   const runPreview = async () => {
     setBusy(true);
     try {
-      const res = await apiFetch<SABImportPreview>('/api/v1/import/sab/preview', {
+      if (file && file.size > 2 * 1024 * 1024) throw new Error('Select a configuration file under 2 MiB.');
+      const raw = file ? await file.text() : content;
+      const res = await apiFetch<ImportPreview>(`/api/v1/import/${source}/preview`, {
         method: 'POST',
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({ content: raw }),
       });
+      setContent(raw);
+      setImportServers(!!res.servers?.length);
+      setImportCategories(!!res.categories?.length);
+      setImportMisc(source === 'sab' && (res.precheck !== undefined || !!res.rate_limit_bytes));
       setPreview(res);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed parsing sabnzbd.ini', true);
+      onNotify(err instanceof Error ? err.message : 'Could not read settings', true);
     } finally {
       setBusy(false);
     }
@@ -825,7 +842,7 @@ export const SABImportWizardView: React.FC<NotifyProps & { onApplied: () => void
   const executeApply = async () => {
     setBusy(true);
     try {
-      await apiFetch('/api/v1/import/sab/apply', {
+      const res = await apiFetch<{ skipped?: number }>(`/api/v1/import/${source}/apply`, {
         method: 'POST',
         body: JSON.stringify({
           content,
@@ -837,10 +854,8 @@ export const SABImportWizardView: React.FC<NotifyProps & { onApplied: () => void
           import_nzb_key: importNzbKey,
         }),
       });
-      onNotify('Imported configuration from sabnzbd.ini');
-      setConfirmOverwrite(false);
-      setPreview(null);
-      setContent('');
+      onNotify(`Imported settings from ${filename}${res.skipped ? `. Skipped ${res.skipped} server(s) already configured` : ''}`);
+      reset();
       onApplied();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Import failed', true);
@@ -859,9 +874,9 @@ export const SABImportWizardView: React.FC<NotifyProps & { onApplied: () => void
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Import from SABnzbd</h1>
+          <h1 className="page-title">Import settings</h1>
           <p className="page-desc">
-            Migrate servers, category policies, and optionally API keys from <span className="mono">sabnzbd.ini</span>.
+            Preview providers and categories from SABnzbd or NZBGet. Test the connections before saving.
           </p>
         </div>
       </div>
@@ -869,33 +884,51 @@ export const SABImportWizardView: React.FC<NotifyProps & { onApplied: () => void
       <div className="alert alert-info">
         <IconAlert />
         <span>
-          <strong>Disk-contract guarantee:</strong> SABnzbd download and completion directories are never adopted. Imported categories start unbound so you can explicitly bind empty private directories under Categories.
+          Existing paths stay unchanged. Bind each new category to an empty folder under Categories.
         </span>
       </div>
 
       <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <div className="field">
-          <label htmlFor="sab-ini-file">Upload sabnzbd.ini</label>
-          <input id="sab-ini-file" type="file" accept=".ini,.txt" onChange={(e) => onFile(e.target.files?.[0] || null)} />
-        </div>
-        <div className="field">
-          <label htmlFor="sab-ini-text">Or paste sabnzbd.ini contents</label>
-          <textarea
-            id="sab-ini-text"
-            className="mono"
-            placeholder={'[servers]\n[[news.example.org]]\nhost = news.example.org\nport = 563'}
-            value={content}
-            onChange={(e) => {
-              setContent(e.target.value);
-              setPreview(null);
-            }}
-          />
-        </div>
-        <div>
-          <button type="button" className="btn btn-primary" disabled={!content.trim() || busy} onClick={runPreview}>
-            {busy ? 'Parsing...' : 'Preview Import'}
-          </button>
-        </div>
+        {preview ? (
+          <div className="btn-row">
+            <strong>{file?.name || filename}</strong>
+            <button type="button" className="btn" disabled={busy} onClick={reset}>Choose another file</button>
+          </div>
+        ) : (
+          <>
+            <div className="field">
+              <label htmlFor="import-source">Import from</label>
+              <select id="import-source" disabled={busy} value={source} onChange={e => {
+                reset();
+                setSource(e.target.value);
+              }}>
+                <option value="sab">SABnzbd (sabnzbd.ini)</option>
+                <option value="nzbget">NZBGet (nzbget.conf)</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="import-file">Upload {filename}</label>
+              <input key={source} id="import-file" type="file" accept=".ini,.conf,.txt" disabled={busy}
+                onChange={e => {
+                  const chosen = e.target.files?.[0] || null;
+                  setFile(chosen);
+                  setContent('');
+                }} />
+            </div>
+            {!file && (
+              <div className="field">
+                <label htmlFor="import-text">Or paste {filename} contents</label>
+                <textarea id="import-text" className="mono" disabled={busy} autoComplete="off" spellCheck={false}
+                  value={content} onChange={e => setContent(e.target.value)} />
+              </div>
+            )}
+            <div>
+              <button type="button" className="btn btn-primary" disabled={(!file && !content.trim()) || busy} onClick={runPreview}>
+                {busy ? 'Parsing...' : 'Preview Import'}
+              </button>
+            </div>
+          </>
+        )}
       </div>
 
       {preview && (
@@ -917,20 +950,20 @@ export const SABImportWizardView: React.FC<NotifyProps & { onApplied: () => void
                 <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
                   {(preview.servers || []).map((s, i) => (
                     <li key={i} className="field-help">
-                      <strong>{s.name}</strong> ({s.address}, {s.backup ? 'backup' : 'main'}, {s.connections} conn)
+                      <strong>{s.name}</strong> ({s.address}, {s.backup ? 'backup' : 'main'}, {s.connections} conn, {s.plaintext ? 'plaintext' : 'TLS'}{!s.enabled && ', disabled'})
                     </li>
                   ))}
                 </ul>
               )}
             </div>
             <div className="stat-card">
-              <div className="stat-label">Category policies discovered (unbound)</div>
+              <div className="stat-label">Categories discovered</div>
               <div className="stat-value tabular">{(preview.categories || []).length}</div>
               {(preview.categories || []).length > 0 && (
                 <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
                   {(preview.categories || []).map((c) => (
                     <li key={c.name} className="field-help">
-                      <strong>{c.name}</strong> (priority {c.priority})
+                      <strong>{c.name}</strong>{c.priority !== undefined && ` (priority ${c.priority})`}
                     </li>
                   ))}
                 </ul>
@@ -938,10 +971,12 @@ export const SABImportWizardView: React.FC<NotifyProps & { onApplied: () => void
             </div>
           </div>
 
-          <fieldset className="field-group">
+          {!!preview.servers?.length && <TestAll servers={preview.servers} source={source} content={content} />}
+
+          <fieldset className="field-group" disabled={busy}>
             <legend>Select Sections to Apply</legend>
             <label className="checkbox-row">
-              <input type="checkbox" checked={importServers} onChange={(e) => setImportServers(e.target.checked)} />
+              <input type="checkbox" disabled={!preview.servers?.length} checked={importServers} onChange={(e) => setImportServers(e.target.checked)} />
               <span>Import {(preview.servers || []).length} server(s)</span>
             </label>
             {importServers && (
@@ -951,13 +986,15 @@ export const SABImportWizardView: React.FC<NotifyProps & { onApplied: () => void
               </label>
             )}
             <label className="checkbox-row">
-              <input type="checkbox" checked={importCategories} onChange={(e) => setImportCategories(e.target.checked)} />
+              <input type="checkbox" disabled={!preview.categories?.length} checked={importCategories} onChange={(e) => setImportCategories(e.target.checked)} />
               <span>Import {(preview.categories || []).length} category policy entries (bind empty directories separately)</span>
             </label>
-            <label className="checkbox-row">
-              <input type="checkbox" checked={importMisc} onChange={(e) => setImportMisc(e.target.checked)} />
-              <span>Import pre-check and speed limit preferences</span>
-            </label>
+            {(preview.precheck !== undefined || !!preview.rate_limit_bytes) && (
+              <label className="checkbox-row">
+                <input type="checkbox" checked={importMisc} onChange={(e) => setImportMisc(e.target.checked)} />
+                <span>Import pre-check and speed limit preferences</span>
+              </label>
+            )}
             {preview.has_api_key && (
               <label className="checkbox-row">
                 <input type="checkbox" checked={importApiKey} onChange={(e) => setImportApiKey(e.target.checked)} />
@@ -976,7 +1013,7 @@ export const SABImportWizardView: React.FC<NotifyProps & { onApplied: () => void
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy}
+              disabled={busy || !(importServers || importCategories || importMisc || importApiKey || importNzbKey)}
               onClick={() => {
                 if (needsConfirm) setConfirmOverwrite(true);
                 else executeApply();

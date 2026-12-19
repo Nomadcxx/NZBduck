@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -138,7 +140,9 @@ func (d *daemon) handleSAB(w http.ResponseWriter, r *http.Request) {
 	case "rename":
 		d.sabRename(w, r)
 	case "change_opts", "change_script":
-		writeJSON(w, http.StatusOK, map[string]any{"status": true})
+		d.sabChangeOpts(w, r, mode)
+	case "get_scripts":
+		writeJSON(w, http.StatusOK, map[string]any{"scripts": []string{"None"}})
 	case "config":
 		d.sabConfigAction(w, r)
 	default:
@@ -372,7 +376,7 @@ func (d *daemon) sabQueue(w http.ResponseWriter, r *http.Request) {
 			d.sabRename(w, r)
 			return
 		case "change_opts", "change_script":
-			writeJSON(w, http.StatusOK, map[string]any{"status": true})
+			d.sabChangeOpts(w, r, name)
 			return
 		default:
 			sabError(w, "unknown queue action")
@@ -489,6 +493,11 @@ func (d *daemon) sabQueue(w http.ResponseWriter, r *http.Request) {
 		"queue": map[string]any{
 			"status":          statusStr,
 			"paused":          paused,
+			"paused_all":      paused && getGlobalPausePP(d.db),
+			"finishaction":    nil,
+			"quota":           "0 ",
+			"left_quota":      "0 ",
+			"have_quota":      false,
 			"my_home":         d.completeDirPath(),
 			"speedlimit":      speedLimitPct,
 			"speedlimit_abs":  speedLimitAbs,
@@ -694,6 +703,17 @@ func (d *daemon) sabHistory(w http.ResponseWriter, r *http.Request) {
 		sabError(w, err.Error())
 		return
 	}
+	// SAB counts history changes. A digest of the listed rows serves the same
+	// purpose: a client that echoes it back gets false until something changes.
+	digest := fnv.New32a()
+	for _, it := range all {
+		fmt.Fprintln(digest, it.ID, it.State, it.CompletedAt, it.Storage, it.Reason, it.Warning, it.Cleanup, it.DisposedBytes)
+	}
+	update := int64(digest.Sum32())
+	if since, err := strconv.ParseInt(sabParam(r, "last_history_update"), 10, 64); err == nil && since == update {
+		writeJSON(w, http.StatusOK, map[string]any{"history": false})
+		return
+	}
 	if search := strings.ToLower(strings.TrimSpace(sabParam(r, "search"))); search != "" {
 		matched := make([]historyJobView, 0, len(all))
 		for _, it := range all {
@@ -767,8 +787,36 @@ func (d *daemon) sabHistory(w http.ResponseWriter, r *http.Request) {
 			"total_size": formatSABSize(stats.Total),
 			"version":    sabVersion,
 			"slots":      slots,
+
+			"last_history_update": update,
 		},
 	})
+}
+
+// sabChangeOpts answers change_opts and change_script truthfully. NZBduck
+// always repairs, unpacks and deletes (SAB pp 3) and runs no scripts.
+func (d *daemon) sabChangeOpts(w http.ResponseWriter, r *http.Request, mode string) {
+	ids, err := parseNZOList(sabParam(r, "value"))
+	value := strings.TrimSpace(sabParam(r, "value2"))
+	if err != nil || len(ids) == 0 || value == "" {
+		sabError(w, "expects two parameters")
+		return
+	}
+	if mode == "change_opts" && value != "3" {
+		sabError(w, "NZBduck always repairs, unpacks and deletes (pp 3)")
+		return
+	}
+	if mode == "change_script" && !strings.EqualFold(value, "none") && !strings.EqualFold(value, "default") {
+		sabError(w, "NZBduck does not run post-processing scripts")
+		return
+	}
+	items, err := d.listQueue("")
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	found := slices.ContainsFunc(items, func(it queueJobView) bool { return slices.Contains(ids, it.ID) })
+	writeJSON(w, http.StatusOK, map[string]any{"status": found})
 }
 
 func (d *daemon) sabRetry(w http.ResponseWriter, r *http.Request) {
@@ -889,28 +937,75 @@ func (d *daemon) sabGetConfig(w http.ResponseWriter, r *http.Request) {
 		bwMax = strconv.FormatInt(cfg.RateLimit, 10)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"config": map[string]any{
-			"misc": map[string]any{
-				"complete_dir":             completeDir,
-				"download_dir":             d.downloadDirPath(),
-				"tv_categories":            []string{},
-				"movie_categories":         []string{},
-				"date_categories":          []string{},
-				"enable_tv_sorting":        false,
-				"enable_movie_sorting":     false,
-				"enable_date_sorting":      false,
-				"pre_check":                cfg.Precheck,
-				"history_retention":        "0",
-				"history_retention_option": "all",
-				"history_retention_number": 0,
-				"bandwidth_max":            bwMax,
-				"bandwidth_perc":           100,
-			},
-			"categories": cats,
-			"sorters":    []any{},
+	servers := make([]map[string]any, 0, len(cfg.Servers))
+	for i, s := range cfg.Servers {
+		host, port, _ := net.SplitHostPort(s.Address)
+		portNum, _ := strconv.Atoi(port)
+		password, priority := "", 0
+		if s.Password != "" {
+			password = "**********"
+		}
+		if s.Backup {
+			priority = 1
+		}
+		servers = append(servers, map[string]any{
+			"name": s.label(i), "displayname": s.label(i), "host": host, "port": portNum,
+			"username": s.Username, "password": password, "connections": s.Connections,
+			"ssl": sabBool(!s.Plaintext), "ssl_verify": 3 * sabBool(!s.Plaintext), "ssl_ciphers": "",
+			"enable": sabBool(s.isEnabled()), "required": 0, "optional": 0, "priority": priority,
+			"retention": s.Retention, "timeout": 25, "pipelining_requests": 1,
+			"expire_date": "", "quota": "", "usage_at_start": 0, "notes": "",
+		})
+	}
+
+	all := map[string]any{
+		"misc": map[string]any{
+			"complete_dir":             completeDir,
+			"download_dir":             d.downloadDirPath(),
+			"tv_categories":            []string{},
+			"movie_categories":         []string{},
+			"date_categories":          []string{},
+			"enable_tv_sorting":        false,
+			"enable_movie_sorting":     false,
+			"enable_date_sorting":      false,
+			"pre_check":                cfg.Precheck,
+			"history_retention":        "0",
+			"history_retention_option": "all",
+			"history_retention_number": 0,
+			"bandwidth_max":            bwMax,
+			"bandwidth_perc":           100,
 		},
-	})
+		"categories": cats,
+		"servers":    servers,
+		"sorters":    []any{},
+	}
+	// Like SAB, section and keyword narrow the reply. Unknown names give {}.
+	section, keyword := sabParam(r, "section"), sabParam(r, "keyword")
+	if section == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"config": all})
+		return
+	}
+	data, ok := all[section]
+	if v, isMap := data.(map[string]any); ok && isMap && keyword != "" {
+		value, found := v[keyword]
+		data, ok = map[string]any{keyword: value}, found
+	}
+	if v, isList := data.([]map[string]any); ok && isList && keyword != "" {
+		kept := slices.DeleteFunc(slices.Clone(v), func(item map[string]any) bool { return item["name"] != keyword })
+		data, ok = kept, len(kept) > 0
+	}
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"config": map[string]any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"config": map[string]any{section: data}})
+}
+
+func sabBool(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (d *daemon) sabFullStatus(w http.ResponseWriter, r *http.Request) {
@@ -933,9 +1028,9 @@ func (d *daemon) sabFullStatus(w http.ResponseWriter, r *http.Request) {
 	servers := make([]map[string]any, 0, len(cfg.Servers))
 	for i, s := range cfg.Servers {
 		servers = append(servers, map[string]any{
-			"servername":     s.label(i),
-			"serveractive":   s.isEnabled(),
-			"serveroptional": s.Backup,
+			"servername":      s.label(i),
+			"serveractive":    s.isEnabled(),
+			"serveroptional":  s.Backup,
 			"servertotalconn": max(1, s.Connections),
 		})
 	}

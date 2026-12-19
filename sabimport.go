@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -25,8 +26,9 @@ type sabImportServer struct {
 }
 
 type sabImportCategory struct {
-	Name       string `json:"name"`
-	Priority   int    `json:"priority"`
+	Name string `json:"name"`
+	// Priority is nil when the source sets none, so an existing one stays.
+	Priority   *int   `json:"priority,omitempty"`
 	IgnoredDir string `json:"ignored_dir,omitempty"`
 }
 
@@ -177,8 +179,9 @@ func parseSABIni(content string) (sabImportResult, error) {
 		if conns <= 0 {
 			conns = 4
 		}
-		if conns > 100 {
-			conns = 100
+		if conns > maxConnections {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("SABnzbd server capped at %d connections", maxConnections))
+			conns = maxConnections
 		}
 		prio, _ := strconv.Atoi(m["priority"])
 		retention, _ := strconv.Atoi(m["retention"])
@@ -200,8 +203,20 @@ func parseSABIni(content string) (sabImportResult, error) {
 		}
 		user := m["username"]
 		pass := m["password"]
+		if encoded, ok := strings.CutPrefix(pass, "!!!encoded!!!"); ok {
+			raw, err := hex.DecodeString(encoded)
+			if err != nil {
+				return res, errors.New("invalid encoded SABnzbd password")
+			}
+			var decoded strings.Builder
+			for _, b := range raw {
+				decoded.WriteRune(rune(b))
+			}
+			pass = decoded.String()
+		}
 		plaintext := !ssl
 		if plaintext && user != "" {
+			plaintext = false
 			res.Warnings = append(res.Warnings, fmt.Sprintf("Server %q uses credentials without SSL in SAB; NZBduck requires TLS for authenticated servers.", name))
 		}
 		res.Servers = append(res.Servers, sabImportServer{
@@ -237,14 +252,13 @@ func parseSABIni(content string) (sabImportResult, error) {
 			continue
 		}
 		seenCats[name] = true
-		p := sabPriorityToInternal(m["priority"])
 		ignoredDir := strings.TrimSpace(m["dir"])
 		if ignoredDir != "" {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("Ignored SAB directory %q for category %q: bind a new empty directory in NZBduck.", ignoredDir, name))
 		}
 		res.Categories = append(res.Categories, sabImportCategory{
 			Name:       name,
-			Priority:   p,
+			Priority:   sabPriorityToInternal(m["priority"]),
 			IgnoredDir: ignoredDir,
 		})
 	}
@@ -255,21 +269,13 @@ func parseSABIni(content string) (sabImportResult, error) {
 	return res, nil
 }
 
-func sabPriorityToInternal(raw string) int {
+// sabPriorityToInternal returns nil for SAB's -100 (use the default).
+func sabPriorityToInternal(raw string) *int {
 	n, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil {
-		return 0
+	if err != nil || n == -100 {
+		return nil
 	}
-	switch {
-	case n == -100:
-		return 0
-	case n <= -1:
-		return -1
-	case n >= 1:
-		return 1
-	default:
-		return 0
-	}
+	return new(max(-1, min(n, 1)))
 }
 
 func parseSpeedValue(raw string) (int64, error) {
@@ -307,7 +313,10 @@ type sabImportOptions struct {
 	ImportMisc       bool `json:"import_misc"`
 }
 
-func applySABImportConfig(cfg *config, parsed sabImportResult, opts sabImportOptions) error {
+// applySABImportConfig returns how many servers it added and skipped. A server
+// already configured with the same address and username is skipped, since a
+// second copy would open more connections than the account allows.
+func applySABImportConfig(cfg *config, parsed sabImportResult, opts sabImportOptions) (added, skipped int, err error) {
 	next := *cfg
 	if next.Categories == nil {
 		next.Categories = map[string]policy{}
@@ -318,36 +327,33 @@ func applySABImportConfig(cfg *config, parsed sabImportResult, opts sabImportOpt
 		}
 		next.Categories = copied
 	}
-	if opts.ImportServers {
+	if opts.ImportServers && len(parsed.Servers) > 0 {
 		var servers []serverConfig
 		if !opts.ReplaceServers {
 			servers = append(servers, next.Servers...)
 		}
+		identity := func(s serverConfig) string { return strings.ToLower(s.Address) + "\x00" + s.Username }
+		seen := map[string]bool{}
+		for _, s := range servers {
+			seen[identity(s)] = true
+		}
 		for _, s := range parsed.Servers {
-			en := s.Enabled
-			sc := serverConfig{
-				Name:        s.Name,
-				Address:     s.Address,
-				Username:    s.Username,
-				Password:    s.Password,
-				Connections: s.Connections,
-				Backup:      s.Backup,
-				Plaintext:   s.Plaintext,
-				Retention:   s.Retention,
-				Enabled:     &en,
+			if seen[identity(s.config())] {
+				skipped++
+				continue
 			}
-			// Enforce TLS when credentials are present rather than failing silently.
-			if sc.Plaintext && sc.Username != "" {
-				sc.Plaintext = false
-			}
-			servers = append(servers, sc)
+			seen[identity(s.config())] = true
+			servers = append(servers, s.config())
+			added++
 		}
 		next.Servers = servers
 	}
 	if opts.ImportCategories {
 		for _, c := range parsed.Categories {
 			pol := next.rules(c.Name)
-			pol.Priority = c.Priority
+			if c.Priority != nil {
+				pol.Priority = *c.Priority
+			}
 			next.Categories[c.Name] = pol
 		}
 	}
@@ -365,26 +371,148 @@ func applySABImportConfig(cfg *config, parsed sabImportResult, opts sabImportOpt
 			next.RateLimit = parsed.RateLimit
 		}
 	}
-	if err := validateConfig(next); err != nil {
-		return err
+	if err = validateConfig(next); err != nil {
+		return 0, 0, err
 	}
 	for i, s := range next.Servers {
-		if err := validateServer(i, s); err != nil {
-			return err
+		if err = validateServer(i, s); err != nil {
+			return 0, 0, err
 		}
 	}
 	*cfg = next
-	return nil
+	return added, skipped, nil
 }
 
-func applySABImport(state *os.File, cfg *config, parsed sabImportResult, opts sabImportOptions) error {
+func applySABImport(state *os.File, cfg *config, parsed sabImportResult, opts sabImportOptions) (added, skipped int, err error) {
 	next := *cfg
-	if err := applySABImportConfig(&next, parsed, opts); err != nil {
-		return err
+	if added, skipped, err = applySABImportConfig(&next, parsed, opts); err != nil {
+		return 0, 0, err
 	}
-	if err := saveConfig(state, next); err != nil {
-		return err
+	if err = saveConfig(state, next); err != nil {
+		return 0, 0, err
 	}
 	*cfg = next
-	return nil
+	return added, skipped, nil
+}
+
+// NZBGet numbers servers and categories independently. Keep the file order,
+// ignore script/control credentials and never translate paths into bindings.
+func parseNZBGet(content string) (sabImportResult, error) {
+	var res sabImportResult
+	if len(content) > 2<<20 {
+		return res, errors.New("nzbget.conf exceeds 2 MiB")
+	}
+	groups := map[string]map[string]string{}
+	var order []string
+	for line := range strings.Lines(strings.TrimPrefix(content, "\ufeff")) {
+		name, val, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || strings.HasPrefix(name, "#") {
+			continue
+		}
+		section, key, ok := strings.Cut(strings.ToLower(strings.TrimSpace(name)), ".")
+		if !ok {
+			continue
+		}
+		number, server := strings.CutPrefix(section, "server")
+		if !server {
+			var category bool
+			number, category = strings.CutPrefix(section, "category")
+			if !category {
+				continue
+			}
+		}
+		id, err := strconv.ParseUint(number, 10, 32)
+		if err != nil || id < 1 {
+			continue
+		}
+		if groups[section] == nil {
+			order = append(order, section)
+			groups[section] = map[string]string{}
+		}
+		groups[section][key] = strings.TrimSpace(val)
+	}
+	seen := map[string]bool{}
+	for _, section := range order {
+		m := groups[section]
+		name := m["name"]
+		if strings.HasPrefix(section, "category") {
+			name = strings.ToLower(name)
+			if !categoryName.MatchString(name) || seen[name] {
+				res.Warnings = append(res.Warnings, "Skipped invalid or duplicate category "+section)
+				continue
+			}
+			seen[name] = true
+			res.Categories = append(res.Categories, sabImportCategory{Name: name})
+			continue
+		}
+		if name == "" {
+			name = section
+		}
+		if m["host"] == "" {
+			return res, fmt.Errorf("%s is missing Host", section)
+		}
+		secure, err := nzbgetBool(m["encryption"], false)
+		if err != nil {
+			return res, fmt.Errorf("%s has invalid Encryption", section)
+		}
+		enabled, err := nzbgetBool(m["active"], true)
+		if err != nil {
+			return res, fmt.Errorf("%s has invalid Active", section)
+		}
+		if !secure && m["username"] != "" {
+			secure = true
+			res.Warnings = append(res.Warnings, section+" requires TLS for credentials. Check the port before importing.")
+		}
+		port := m["port"]
+		if port == "" {
+			port = "119"
+			if secure {
+				port = "563"
+			}
+		}
+		conns, err := strconv.Atoi(m["connections"])
+		if m["connections"] == "" {
+			conns, err = 4, nil
+		}
+		if err != nil || conns < 1 {
+			return res, fmt.Errorf("%s has invalid Connections", section)
+		}
+		if conns > maxConnections {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s capped at %d connections", section, maxConnections))
+		}
+		level, err := strconv.Atoi(m["level"])
+		if m["level"] != "" && (err != nil || level < 0) {
+			return res, fmt.Errorf("%s has invalid Level", section)
+		}
+		retention, err := strconv.Atoi(m["retention"])
+		if m["retention"] != "" && err != nil {
+			return res, fmt.Errorf("%s has invalid Retention", section)
+		}
+		s := sabImportServer{Name: name, Address: net.JoinHostPort(strings.Trim(m["host"], "[]"), port), Username: m["username"], Password: m["password"], HasPassword: m["password"] != "", Connections: min(conns, maxConnections), Backup: level > 0, Plaintext: !secure, Retention: retention, Enabled: enabled}
+		if err := validateServer(len(res.Servers), s.config()); err != nil {
+			return res, fmt.Errorf("%s: %w", section, err)
+		}
+		res.Servers = append(res.Servers, s)
+	}
+	if len(res.Servers)+len(res.Categories) == 0 {
+		return res, errors.New("no NZBGet servers or categories found")
+	}
+	return res, nil
+}
+
+// nzbgetBool accepts NZBGet's yes/no and the common true/false and 1/0.
+func nzbgetBool(raw string, def bool) (bool, error) {
+	switch strings.ToLower(raw) {
+	case "":
+		return def, nil
+	case "yes", "true", "1":
+		return true, nil
+	case "no", "false", "0":
+		return false, nil
+	}
+	return false, errors.New("invalid boolean")
+}
+
+func (s sabImportServer) config() serverConfig {
+	return serverConfig{Name: s.Name, Address: s.Address, Username: s.Username, Password: s.Password, Connections: s.Connections, Backup: s.Backup, Plaintext: s.Plaintext, Retention: s.Retention, Enabled: &s.Enabled}
 }

@@ -190,6 +190,7 @@ export interface CategoryPolicy {
   expire_days: number;
   password_hold_hours: number;
   priority: number;
+  library: string;
 }
 
 export interface CategoryView {
@@ -249,21 +250,11 @@ export interface LogEntry {
   message: string;
 }
 
-export interface SABImportPreview {
-  servers: Array<{
-    name: string;
-    address: string;
-    username: string;
-    has_password: boolean;
-    connections: number;
-    backup: boolean;
-    plaintext: boolean;
-    retention: number;
-    enabled: boolean;
-  }> | null;
+export interface ImportPreview {
+  servers: ServerView[] | null;
   categories: Array<{
     name: string;
-    priority: number;
+    priority?: number;
     ignored_dir?: string;
   }> | null;
   has_api_key: boolean;

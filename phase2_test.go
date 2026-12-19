@@ -37,7 +37,7 @@ func TestPublishPack(t *testing.T) {
 	out := e.bind("tv")
 	m := e.nntp
 	id := e.post("tv", m.post("Show.S01E01.mkv", []byte("one"), 3), m.post("Show.S01E02.mkv", []byte("two"), 3), m.post("Show.S01E01.srt", []byte("sub"), 3))
-	dir := filepath.Join(out, "job-"+id)
+	dir := filepath.Join(out, "example")
 	e.call("fetch", id)
 	side := filepath.Join(dir, "Show.S01E01.srt")
 	if e.read(side) != "sub" || !strings.Contains(e.call("history"), "completed") {
@@ -53,6 +53,56 @@ func TestPublishPack(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) || e.call("history") != "" {
 		t.Fatalf("claim %v", err)
+	}
+}
+
+func TestOutputName(t *testing.T) {
+	for job, want := range map[string]string{
+		"Show.S01E01.1080p.nzb":  "Show.S01E01.1080p",
+		"Film {{secret}}.nzb":    "Film",
+		"a/b\\c:d.NZB":           "a_b_c_d",
+		".@- Hidden.nzb":         "Hidden",
+		"Tab\there":              "Tab_here",
+		"abw-book-0a1b2c3d":      "abw-book-0a1b2c3d",
+		"... .nzb":               "job-7",
+		strings.Repeat("x", 241): "job-7",
+	} {
+		if got := outputName(7, job); got != want {
+			t.Errorf("%q: got %q, want %q", job, got, want)
+		}
+	}
+}
+
+func TestDeobfuscate(t *testing.T) {
+	const random = "q8Zk3pkwenys02e29tec6"
+	main := func(name string) payload { return payload{name: name, size: 1, main: true} }
+	for _, tc := range []struct {
+		name, job string
+		files     []payload
+		want      []string
+	}{
+		{"lone random main", "Show.S01E01.nzb", []payload{main(random + ".mkv"), {name: random + ".en.srt"}, {name: "Show.nfo"}},
+			[]string{"Show.S01E01.mkv", "Show.S01E01.en.srt", "Show.nfo"}},
+		{"real name", "Show.S01E01.nzb", []payload{main("Show.S01E01.1080p.mkv")}, []string{"Show.S01E01.1080p.mkv"}},
+		{"two mains", "Show.S01.nzb", []payload{main(random + ".mkv"), main("other1234567890.mkv")}, []string{random + ".mkv", "other1234567890.mkv"}},
+		{"unsafe job", "... .nzb", []payload{main(random + ".mkv")}, []string{random + ".mkv"}},
+		{"collision", "Show.nzb", []payload{main(random + ".mkv"), {name: "Show.mkv"}}, []string{random + ".mkv", "Show.mkv"}},
+	} {
+		deobfuscate(tc.files, tc.job)
+		for i, f := range tc.files {
+			if f.name != tc.want[i] {
+				t.Errorf("%s: file %d is %q, want %q", tc.name, i, f.name, tc.want[i])
+			}
+		}
+	}
+	e := newEnv(t)
+	out := e.bind("tv")
+	e.nzb = filepath.Join(e.base, "Show.S02E07.1080p.nzb")
+	id := e.post("tv", e.nntp.post(random+".mkv", []byte("video"), 5), e.nntp.post(random+".srt", []byte("sub"), 3))
+	e.call("fetch", id)
+	dir := filepath.Join(out, "Show.S02E07.1080p")
+	if e.read(filepath.Join(dir, "Show.S02E07.1080p.mkv")) != "video" || e.read(filepath.Join(dir, "Show.S02E07.1080p.srt")) != "sub" {
+		t.Fatal("obfuscated release kept its random name")
 	}
 }
 
@@ -88,13 +138,13 @@ func TestArchive(t *testing.T) {
 	data := zipFile(t, "inner.zip", inner)
 	id := e.post("movies", e.nntp.post("outer.zip", data, len(data)))
 	e.call("fetch", id)
-	if e.read(filepath.Join(out, "job-"+id, "Movie.2024.mkv")) != "sample film" {
+	if e.read(filepath.Join(out, "example", "Movie.2024.mkv")) != "sample film" {
 		t.Fatal("nested contents")
 	}
 }
 
 func TestRepair(t *testing.T) {
-	for _, how := range []string{"obfuscated", "missing", "body", "damaged", "whole", "unrecoverable"} {
+	for _, how := range []string{"obfuscated", "volume-only", "volume-repair", "volume-mixed", "missing", "body", "damaged", "whole", "unrecoverable"} {
 		t.Run(how, func(t *testing.T) {
 			e := newEnv(t)
 			out := e.bind("movies")
@@ -106,10 +156,14 @@ func TestRepair(t *testing.T) {
 			if how == "whole" {
 				blocks = "-c8"
 			}
-			e.tool(dir, "par2", "c", "-q", "-t1", "-s4", blocks, "-n1", "set.par2", name)
+			volumes := "-n1"
+			if how == "volume-only" {
+				volumes = "-n2"
+			}
+			e.tool(dir, "par2", "c", "-q", "-t1", "-s4", blocks, volumes, "set.par2", name)
 			posted := "obfuscated"
 			upload := bytes.Clone(data)
-			if how != "obfuscated" {
+			if how != "obfuscated" && how != "volume-only" {
 				posted = name
 			}
 			switch how {
@@ -122,7 +176,7 @@ func TestRepair(t *testing.T) {
 				for part := 1; part <= 4; part++ {
 					e.nntp.lose(name, part)
 				}
-			case "damaged":
+			case "damaged", "volume-repair":
 				upload[0] ^= 1
 			case "unrecoverable":
 				clear(upload)
@@ -131,10 +185,27 @@ func TestRepair(t *testing.T) {
 			paths, err := filepath.Glob(filepath.Join(dir, "*.par2"))
 			e.must(err)
 			for _, v := range paths {
+				if strings.HasPrefix(how, "volume-") && !volumeName.MatchString(v) {
+					continue
+				}
 				b := []byte(e.read(v))
-				files = append(files, e.nntp.post(filepath.Base(v), b, len(b)))
+				label := filepath.Base(v)
+				if how == "volume-only" {
+					label = fmt.Sprintf("random%d%s", len(files), volumeName.FindString(label))
+				}
+				files = append(files, e.nntp.post(label, b, len(b)))
+			}
+			if how == "volume-mixed" {
+				other := par2Index(4, "other.mkv", 32)
+				files = append(files, e.nntp.post("set.vol99+1.par2", other, len(other)))
 			}
 			id := e.post("movies", files...)
+			if how == "volume-mixed" {
+				if err := e.try("fetch", id); err == nil || !strings.Contains(err.Error(), "multiple PAR2 sets") {
+					t.Fatalf("accepted mixed sets: %v", err)
+				}
+				return
+			}
 			if how == "unrecoverable" {
 				if err := e.try("fetch", id); err == nil || !strings.Contains(e.call("history"), "repair impossible") || e.disk().Allocated != 0 {
 					t.Fatalf("failed repair: %v", err)
@@ -142,7 +213,7 @@ func TestRepair(t *testing.T) {
 				return
 			}
 			e.call("fetch", id)
-			if e.read(filepath.Join(out, "job-"+id, name)) != string(data) {
+			if e.read(filepath.Join(out, "example", name)) != string(data) {
 				t.Fatal("repair content mismatch")
 			}
 		})
@@ -154,9 +225,9 @@ func TestPostWorker(t *testing.T) {
 	out := e.bind("tv")
 	e.call("discard", "1")
 	data := zipFile(t, "Show.S01E01.mkv", []byte("movie"))
-	id := e.post("tv", e.nntp.post("show.zip", data, len(data)))
+	e.post("tv", e.nntp.post("show.zip", data, len(data)))
 	stop := e.startWorker()
-	dir := filepath.Join(out, "job-"+id)
+	dir := filepath.Join(out, "example")
 	e.within(3*time.Second, "publication", func() bool { return strings.Contains(e.call("history"), "completed") })
 	e.must(os.Rename(filepath.Join(dir, "Show.S01E01.mkv"), filepath.Join(e.base, "library")))
 	e.within(promptly, "move cleanup", func() bool { return strings.Contains(e.call("history"), "claimed") })
@@ -243,7 +314,11 @@ func TestEncrypted(t *testing.T) {
 			default:
 				e.must(err)
 			}
-			if e.read(filepath.Join(out, "job-"+id, "Film.mkv")) != "protected" {
+			folder := strings.TrimSuffix(filepath.Base(e.nzb), ".nzb")
+			if how == "filename" {
+				folder = "Film"
+			}
+			if e.read(filepath.Join(out, folder, "Film.mkv")) != "protected" {
 				t.Fatal("wrong output")
 			}
 		})
@@ -257,7 +332,7 @@ func TestPublishRecovery(t *testing.T) {
 			out := e.bind("tv")
 			data := zipFile(t, "Release.mkv", []byte("payload"))
 			id := e.post("tv", e.nntp.post("release.zip", data, len(data)))
-			target := filepath.Join(out, "job-"+id)
+			target := filepath.Join(out, "example")
 			e.must(os.Mkdir(target, 0700))
 			stranger := filepath.Join(target, "other")
 			e.must(os.WriteFile(stranger, []byte("stranger"), 0600))
@@ -304,7 +379,7 @@ func TestClaims(t *testing.T) {
 			e.configure(settings...)
 			id := e.post("tv", e.nntp.post("Show.mkv", []byte("main"), 4), e.nntp.post("Show.srt", []byte("sub"), 3))
 			e.call("fetch", id)
-			dir := filepath.Join(out, "job-"+id)
+			dir := filepath.Join(out, "example")
 			file, side := filepath.Join(dir, "Show.mkv"), filepath.Join(dir, "Show.srt")
 			library := filepath.Join(e.base, "library")
 			switch how {
@@ -319,7 +394,7 @@ func TestClaims(t *testing.T) {
 				e.must(os.Rename(out, out+".saved"))
 				e.must(os.Mkdir(out, 0700))
 				e.call("process")
-				if e.disk().Outputs[0].Warning == "" || e.read(filepath.Join(out+".saved", "job-"+id, "Show.srt")) != "sub" {
+				if e.disk().Outputs[0].Warning == "" || e.read(filepath.Join(out+".saved", "example", "Show.srt")) != "sub" {
 					t.Fatal("missing mount")
 				}
 				e.must(os.Remove(out))
@@ -417,7 +492,7 @@ func TestCrossDevice(t *testing.T) {
 			if d.Devices[d.Outputs[0].Device].Allocated != d.Outputs[0].Allocated {
 				t.Fatal("destination not accounted for")
 			}
-			if e.read(filepath.Join(out, "job-"+id, "Show.mkv")) != string(data) || len(d.Outputs) != 1 || d.Outputs[0].Reserved != 0 || len(d.Outputs[0].Unknown) != 0 || d.Allocated != 0 || d.Reserved != 0 {
+			if e.read(filepath.Join(out, "example", "Show.mkv")) != string(data) || len(d.Outputs) != 1 || d.Outputs[0].Reserved != 0 || len(d.Outputs[0].Unknown) != 0 || d.Allocated != 0 || d.Reserved != 0 {
 				t.Fatalf("cross-device %+v", d)
 			}
 			if list, err := os.ReadDir(stage); err != nil || len(list) != 1 {
@@ -433,7 +508,7 @@ func TestStandalone(t *testing.T) {
 	for _, name := range []string{"only.txt", "only.srt", "only.iso"} {
 		id := e.post("default", e.nntp.post(name, []byte("value"), 5))
 		e.call("fetch", id)
-		if e.read(filepath.Join(out, "job-"+id, name)) != "value" {
+		if e.read(filepath.Join(out, "example", name)) != "value" {
 			t.Fatal("lost standalone payload")
 		}
 		e.call("claim", id)
@@ -547,7 +622,7 @@ func TestUnrar(t *testing.T) {
 	e.must(err)
 	id := e.post("movies", e.nntp.post("Movie.rar", data, len(data)))
 	e.call("fetch", id)
-	if e.read(filepath.Join(out, "job-"+id, "Movie.2020.mkv")) != "hello" {
+	if e.read(filepath.Join(out, "example", "Movie.2020.mkv")) != "hello" {
 		t.Fatal("RAR payload")
 	}
 }
@@ -575,7 +650,7 @@ func TestMoveRollback(t *testing.T) {
 	out := e.bind("tv")
 	id := e.post("tv", e.nntp.post("Show.mkv", []byte("main"), 4), e.nntp.post("Show.srt", []byte("sub"), 3))
 	e.call("fetch", id)
-	dir := filepath.Join(out, "job-"+id)
+	dir := filepath.Join(out, "example")
 	open, err := os.Open(dir)
 	e.must(err)
 	defer open.Close()
@@ -613,7 +688,7 @@ func TestClaimCrash(t *testing.T) {
 			if !e.crash(point, "", "claim", id) {
 				t.Fatalf("missed %s", point)
 			}
-			if _, err := os.Stat(filepath.Join(out, "job-"+id)); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(out, "example")); !os.IsNotExist(err) {
 				t.Fatal("disposal still in watch tree")
 			}
 			d := e.disk()
@@ -664,7 +739,7 @@ func TestExpansionWait(t *testing.T) {
 	}
 	e.must(fill(4 << 20))
 	e.call("process")
-	if len(e.read(filepath.Join(out, "job-"+id, "Show.mkv"))) != 2<<20 || e.nntp.bodies.Load() != 1 {
+	if len(e.read(filepath.Join(out, "example", "Show.mkv"))) != 2<<20 || e.nntp.bodies.Load() != 1 {
 		t.Fatal("did not resume post-processing")
 	}
 }
@@ -676,7 +751,7 @@ func TestPublishReplacement(t *testing.T) {
 	if !e.crash("after-publish", "", "fetch", id) {
 		t.Fatal("missed rename")
 	}
-	file := filepath.Join(out, "job-"+id, "Release.mkv")
+	file := filepath.Join(out, "example", "Release.mkv")
 	e.must(os.Rename(file, filepath.Join(e.base, "real")))
 	e.must(os.WriteFile(file, []byte("replacement"), 0600))
 	e.call("process")
@@ -721,5 +796,21 @@ func TestPostCleanupOwner(t *testing.T) {
 	e.must(w.tidy(0))
 	if d := e.disk(); d.Pending != 0 || d.Allocated != 0 {
 		t.Fatal("cleanup not resumed")
+	}
+}
+
+func TestRARVolumeListing(t *testing.T) {
+	const service = "Name: QO\nType: Service\nSize: 74\nAttributes: .B\n\n"
+	const file = "Name: Video.mkv\nType: File\nSize: 100000000\nRatio: "
+	const last = "Name: sub.srt\nType: File\nSize: 19"
+	listing := file + "-->\n\n" + service + file + "<->\n\n" + service + file + "<--\n\n" + last
+	got, err := members(listing, true)
+	if err != nil || len(got) != 2 || got[0].size != 100000000 || got[1].name != "sub.srt" {
+		t.Fatalf("%+v: %v", got, err)
+	}
+	for _, bad := range []string{file + "<--", file + "-->", file + "-->\n\n" + last, "Name: QO\nType: Unix symbolic link", file + "-->\n\n" + file + "<--\nAttributes: lrwxrwxrwx"} {
+		if _, err := members(bad, true); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
 	}
 }

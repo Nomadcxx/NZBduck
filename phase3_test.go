@@ -455,6 +455,42 @@ func TestSABExtraClientCalls(t *testing.T) {
 	if _, ok := ss["servers"].(map[string]any); !ok {
 		t.Fatalf("server_stats: %+v", ss)
 	}
+
+	// Parity with SABnzbd 5.2 for calls that clients make.
+	if r := a.sabGet("mode=get_scripts&apikey=" + a.apiKey); fmt.Sprint(r["scripts"]) != "[None]" {
+		t.Fatalf("get_scripts: %+v", r)
+	}
+	servers := a.sabGet("mode=get_config&section=servers&apikey=" + a.apiKey)["config"].(map[string]any)["servers"].([]any)
+	if srv := servers[0].(map[string]any); len(servers) != 1 || srv["port"].(float64) == 0 || srv["ssl"] != 0.0 || srv["enable"] != 1.0 {
+		t.Fatalf("get_config servers: %+v", servers)
+	}
+	if r := a.sabGet("mode=get_config&section=misc&keyword=pre_check&apikey=" + a.apiKey); fmt.Sprint(r) != "map[config:map[misc:map[pre_check:true]]]" {
+		t.Fatalf("get_config keyword: %+v", r)
+	}
+	if r := a.sabGet("mode=get_config&section=misc&keyword=nope&apikey=" + a.apiKey); fmt.Sprint(r) != "map[config:map[]]" {
+		t.Fatalf("get_config unknown keyword: %+v", r)
+	}
+	a.sabGet("mode=pause_pp&apikey=" + a.apiKey)
+	if q := a.sabGet("mode=queue&apikey=" + a.apiKey)["queue"].(map[string]any); q["paused_all"] != true {
+		t.Fatalf("paused_all: %+v", q)
+	}
+	h := a.sabGet("mode=history&apikey=" + a.apiKey)["history"].(map[string]any)
+	if r := a.sabGet(fmt.Sprintf("mode=history&last_history_update=%.0f&apikey=%s", h["last_history_update"], a.apiKey)); r["history"] != false {
+		t.Fatalf("unchanged history resent: %+v", r)
+	}
+	for q, want := range map[string]any{
+		"mode=change_opts&value2=3&value=" + id1:                 true,
+		"mode=queue&name=change_opts&value2=3&value=" + id1:      true,
+		"mode=change_opts&value2=3&value=SABnzbd_nzo_999":        false,
+		"mode=change_opts&value2=1&value=" + id1:                 false,
+		"mode=change_script&value2=None&value=" + id1:            true,
+		"mode=change_script&value2=notify.py&value=" + id1:       false,
+		"mode=queue&name=change_script&value2=x.sh&value=" + id1: false,
+	} {
+		if r := a.sabGet(q + "&apikey=" + a.apiKey); r["status"] != want {
+			t.Fatalf("%s: %+v", q, r)
+		}
+	}
 }
 
 func TestURLIntakeSSRF(t *testing.T) {
@@ -820,5 +856,208 @@ func TestNativeAPIAuthSetupAndCSRF(t *testing.T) {
 				t.Fatalf("secret %q leaked in log entry: %+v", sec, entry)
 			}
 		}
+	}
+}
+
+func TestProviderImport(t *testing.T) {
+	a := newAPIEnv(t, false)
+	_, port, _ := strings.Cut(a.nntp.addr, ":")
+	conf := "Server1.Host=127.0.0.1\nServer1.Port=" + port + `
+Server1.Encryption=no
+Server2.Host=news.example.org
+Server2.Active=no
+Server2.Name=Block
+Server2.Encryption=yes
+Server2.Username=user
+Server2.Password=private=value
+Server2.Connections=600
+Server2.Level=2
+ControlPassword=ignored-control
+Category1.Name=Audio
+Category1.DestDir=/existing/audio
+`
+	post := func(action string, params map[string]any, code int) string {
+		t.Helper()
+		params["content"] = conf
+		body, err := json.Marshal(params)
+		a.must(err)
+		req, err := http.NewRequest("POST", a.ts.URL+"/api/v1/import/nzbget/"+action, bytes.NewReader(body))
+		a.must(err)
+		req.Header.Set("X-Api-Key", a.apiKey)
+		resp, err := http.DefaultClient.Do(req)
+		a.must(err)
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		a.must(err)
+		s := string(raw)
+		if resp.StatusCode != code || strings.Contains(s, "private=value") || strings.Contains(s, "ignored-control") || strings.Contains(s, "/existing/audio") {
+			t.Fatalf("unexpected %s response (%d)", action, resp.StatusCode)
+		}
+		return s
+	}
+	if !strings.Contains(post("preview", map[string]any{}, 200), `"name":"audio"`) ||
+		!strings.Contains(post("test", map[string]any{"server": 0}, 200), `"ok":true`) {
+		t.Fatal("missing category or failed connection probe")
+	}
+	post("test", map[string]any{"server": -1}, 400)
+	post("test", map[string]any{}, 400)
+	_, before := a.daemon.snapshot()
+	if len(before.Servers) != 1 {
+		t.Fatal("preview changed providers")
+	}
+	a.must(a.daemon.updateConfig(func(c *config) error {
+		c.Categories = map[string]policy{"audio": {Priority: 1}}
+		return nil
+	}))
+	post("apply", map[string]any{"import_servers": true, "replace_servers": true, "import_categories": true, "import_api_key": true}, 200)
+	_, cfg := a.daemon.snapshot()
+	if cfg.Categories["audio"].Priority != 1 {
+		t.Fatal("NZBGet import reset an existing category priority")
+	}
+	if !strings.Contains(post("apply", map[string]any{"import_servers": true}, 200), `"skipped":2`) {
+		t.Fatal("reimport did not skip configured providers")
+	}
+	if _, again := a.daemon.snapshot(); len(again.Servers) != 2 {
+		t.Fatal("reimport duplicated providers")
+	}
+	if len(cfg.Servers) != 2 || cfg.APIKey != a.apiKey || !cfg.Servers[0].Plaintext {
+		t.Fatal("wrong imported settings")
+	}
+	s := cfg.Servers[1]
+	if s.Address != "news.example.org:563" || !s.Backup || s.isEnabled() || s.Connections != maxConnections || s.Password != "private=value" || s.Plaintext {
+		t.Fatal("wrong backup provider")
+	}
+	if _, ok := cfg.Categories["audio"]; !ok {
+		t.Fatal("category not imported")
+	}
+	conf = "Category1.Name=books"
+	post("apply", map[string]any{"import_servers": true, "replace_servers": true}, 200)
+	_, cfg = a.daemon.snapshot()
+	if len(cfg.Servers) != 2 {
+		t.Fatal("empty import erased existing providers")
+	}
+	for _, bad := range []string{"1.Host=localhost", "Server1.Host=h\nServer1.Port=0", "Server1.Host=h\nServer1.Level=wrong", "Server1.Host=h\nServer1.Connections=-1",
+		"Server1.Host=h\nServer1.Encryption=maybe", "Server1.Host=h\nServer1.Active=sometimes"} {
+		if _, err := parseNZBGet(bad); err == nil {
+			t.Fatal("accepted invalid configuration")
+		}
+	}
+	forced, err := parseNZBGet("Server1.Host=h\nServer1.Username=u\nServer1.Password=p")
+	if err != nil || forced.Servers[0].Address != "h:563" || forced.Servers[0].Plaintext {
+		t.Fatalf("credentials without encryption: %+v %v", forced.Servers, err)
+	}
+	sab, err := parseSABIni("[servers]\n[[test]]\nhost = news.example.org\nusername = user\npassword = !!!encoded!!!612362\n")
+	a.must(err)
+	if sab.Servers[0].Password != "a#b" {
+		t.Fatal("encoded password lost")
+	}
+}
+
+func TestRebind(t *testing.T) {
+	a := newAPIEnv(t, false)
+	d := a.daemon
+	work := t.TempDir()
+	outputs := map[string]string{"tv": t.TempDir(), "movies": t.TempDir(), "default": t.TempDir()}
+	for _, path := range []string{work, outputs["tv"], outputs["movies"], outputs["default"]} {
+		a.must(os.Chmod(path, 0700))
+	}
+	refuse := func(why string) {
+		t.Helper()
+		if err := d.rebind(work, outputs); err == nil {
+			t.Fatalf("accepted %s", why)
+		}
+		a.must(checkRoot(d.db, d.root))
+	}
+	sql := func(q string) {
+		t.Helper()
+		_, err := d.db.Exec(q)
+		a.must(err)
+	}
+	refuse("running queue")
+	a.must(setGlobalPause(d.db, true, 0))
+	sql("UPDATE jobs SET state='held'")
+	refuse("held job")
+	sql("UPDATE jobs SET state='discarded'; UPDATE attempts SET cleaned_at=NULL,cleanup_reason=NULL,workspace='attempt-1'")
+	refuse("unresolved workspace")
+	sql("UPDATE attempts SET workspace='',cleanup_reason='discarded'")
+	refuse("pending disposal")
+	sql("UPDATE attempts SET cleaned_at=unixepoch(); INSERT INTO publications(attempt,stage,target,published) VALUES(1,'test','example',unixepoch())")
+	refuse("unclaimed output")
+	sql("UPDATE publications SET claimed=unixepoch(); UPDATE jobs SET state='claimed',hidden=0")
+	for _, path := range []string{a.root, a.tvOut, work, outputs["tv"]} {
+		f := filepath.Join(path, "unknown")
+		a.must(os.WriteFile(f, []byte("untouched"), 0600))
+		refuse("nonempty " + path)
+		if _, err := os.Lstat(filepath.Join(work, marker)); !os.IsNotExist(err) {
+			t.Fatal("wrote markers before validating all destinations")
+		}
+		if a.read(f) != "untouched" {
+			t.Fatal("changed unknown file")
+		}
+		a.must(os.Remove(f))
+	}
+	a.must(os.WriteFile(filepath.Join(work, marker), []byte("foreign"), 0600))
+	refuse("foreign marker")
+	a.must(os.Remove(filepath.Join(work, marker)))
+	old := outputs["tv"]
+	outputs["tv"] = work
+	refuse("overlap")
+	outputs["tv"] = old
+	for _, point := range []string{"rebind-intent", "rebind-marker"} {
+		t.Run(point, func(t *testing.T) {
+			hit := false
+			inject(t, func(name string) error {
+				if name == point {
+					hit = true
+					return io.ErrUnexpectedEOF
+				}
+				return nil
+			})
+			if err := d.rebind(work, outputs); err != io.ErrUnexpectedEOF || !hit {
+				t.Fatalf("interruption: %v", err)
+			}
+			a.must(checkRoot(d.db, d.root))
+			if d.completeDirPath() != a.defOut {
+				t.Fatal("partial move")
+			}
+		})
+	}
+	data, err := json.Marshal(map[string]any{"work": work, "outputs": outputs})
+	a.must(err)
+	for _, key := range []string{a.nzbKey, a.apiKey} {
+		req, err := http.NewRequest("POST", a.ts.URL+"/api/v1/settings/rebind", bytes.NewReader(data))
+		a.must(err)
+		req.Header.Set("X-Api-Key", key)
+		res, err := http.DefaultClient.Do(req)
+		a.must(err)
+		res.Body.Close()
+		if (res.StatusCode == 200) != (key == a.apiKey) {
+			t.Fatalf("rebind status %d", res.StatusCode)
+		}
+	}
+	if checkRoot(d.db, d.root) == nil {
+		t.Fatal("old worker still eligible")
+	}
+	d.close()
+	root, err := openRoot(d.db, a.state, true)
+	a.must(err)
+	defer root.Close()
+	if root.Name() != work {
+		t.Fatal("wrong work root")
+	}
+	cfg := config{}
+	defer cfg.closeRoots()
+	a.must(cfg.openDestinations(d.db, true))
+	for cat, path := range outputs {
+		_, out, err := cfg.roots[cat].dirs(root)
+		a.must(err)
+		if out.Name() != path {
+			t.Fatal("wrong output root")
+		}
+	}
+	hist, err := d.listHistory("", "", false, nil)
+	a.must(err)
+	if len(hist) != 1 || hist[0].Storage != filepath.Join(a.defOut, "example") {
+		t.Fatal("changed history")
 	}
 }

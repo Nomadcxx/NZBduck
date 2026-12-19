@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"database/sql"
@@ -18,20 +19,39 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// inflight bounds the articles a download keeps in flight: two per main
-// connection, so connections stay busy while the writer catches up. Each
-// buffers at most maxArticle.
-func (cfg config) inflight() int {
+// attemptTimeout replaces nntppool's adaptive 2s dispatch deadline, which a
+// cold TLS pool can exceed on a STAT burst. It keeps room for a backup
+// attempt inside the 60s pre-check batch deadline.
+var attemptTimeout = 25 * time.Second
+
+const maxActiveFiles = 16
+
+func (cfg config) mainConnections() int {
 	n := 0
 	for _, s := range cfg.Servers {
 		if s.isEnabled() && !s.Backup {
 			n += max(1, s.Connections)
 		}
 	}
-	return max(2, 2*n)
+	return max(1, n)
 }
 
-func (cfg config) connect(ctx context.Context) (*nntppool.Client, error) {
+// inflight bounds the articles a download keeps in flight: two per main
+// connection, so connections stay busy while the writer catches up, but no
+// more than 64 beyond one each, since each buffers at most maxArticle.
+func (cfg config) inflight() int {
+	n := cfg.mainConnections()
+	return max(2, min(2*n, n+64))
+}
+
+// activeFiles bounds how many files may be open or finishing concurrently.
+// Single-connection downloads stay strictly file-at-a-time; multi-connection
+// downloads overlap files so one slow article or fdatasync cannot stall slots.
+func (cfg config) activeFiles() int {
+	return min(maxActiveFiles, cfg.mainConnections())
+}
+
+func (cfg config) connect(ctx context.Context, timing *downloadTiming) (*nntppool.Client, error) {
 	var providers []nntppool.Provider
 	for i, s := range cfg.Servers {
 		if !s.isEnabled() {
@@ -43,11 +63,15 @@ func (cfg config) connect(ctx context.Context) (*nntppool.Client, error) {
 		host, _, _ := net.SplitHostPort(s.Address)
 		server := nntppool.Provider{
 			Name: s.label(i), Host: s.Address, Backup: s.Backup,
-			Connections: max(1, s.Connections), StatInflight: 32, SkipPing: true,
-			Auth: nntppool.Auth{Username: s.Username, Password: s.Password},
+			Connections: max(1, s.Connections), SkipPing: true, // ponytail: StatInflight>Inflight lets busy nntppool v5.0.2 conns steal a second BODY off hotReqCh and block on bodySem
+			AttemptTimeout: attemptTimeout,
+			Auth:           nntppool.Auth{Username: s.Username, Password: s.Password},
 		}
 		if !s.Plaintext {
 			server.TLSConfig = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+			if timing != nil {
+				server.TLSConfig.VerifyConnection = timing.verified
+			}
 		}
 		providers = append(providers, server)
 	}
@@ -65,9 +89,13 @@ type download struct {
 	root, state               *os.File
 	resuming                  bool
 	id, attempt, floor, block int64
+	timing                    *downloadTiming
+	postStarted               time.Time
 	// stats receives the providers' statistics when run returns, if set.
-	stats   *nntppool.ClientStats
-	tracker *runtimeTracker
+	stats        *nntppool.ClientStats
+	tracker      *runtimeTracker
+	digests      map[string][16]byte
+	hashOnFinish bool
 }
 
 func (j download) transition(state string, reserved int64, reason string) error {
@@ -131,7 +159,7 @@ var errNoJob = errors.New("no eligible job")
 // cap blocks are held on the way. The claim fails if a client changed the
 // job or asked to stop it after the read.
 func next(db *sql.DB, root, stateDir *os.File, cfg config, id int64) (download, *nzb, error) {
-	j := download{db: db, root: root, state: stateDir, floor: cfg.Floor}
+	j := download{db: db, root: root, state: stateDir, floor: cfg.Floor, digests: map[string][16]byte{}}
 	if id == 0 {
 		if paused, _ := getGlobalPause(db); paused {
 			return j, nil, errNoJob
@@ -297,14 +325,22 @@ func (j download) backoff(reason string) error {
 // commits in between, SQLite refuses this stale write instead of letting both
 // spend the same bytes.
 func (j download) reserve(state string, remaining, done int64) error {
+	return j.reserveWith(state, remaining, done, nil)
+}
+
+func (j download) reserveWith(state string, remaining, done int64, extra func(*sql.Tx) error) error {
 	if remaining < 0 || done < 0 || remaining > math.MaxInt64/3 || done > (math.MaxInt64-3*remaining)/2 {
 		return errors.New("reservation size overflow")
 	}
 	need := remaining*3 + done*2
-	return j.budget(state, need, remaining+done)
+	return j.budgetWith(state, need, remaining+done, extra)
 }
 
 func (j download) budget(state string, need, copyBytes int64) error {
+	return j.budgetWith(state, need, copyBytes, nil)
+}
+
+func (j download) budgetWith(state string, need, copyBytes int64, extra func(*sql.Tx) error) error {
 	tx, err := j.db.Begin()
 	if err != nil {
 		return err
@@ -339,6 +375,11 @@ func (j download) budget(state string, need, copyBytes int64) error {
 			return err
 		}
 	}
+	if extra != nil {
+		if err = extra(tx); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -355,11 +396,11 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 		return err
 	}
 	j.block = block
-	var name, directory string
-	if err = j.db.QueryRow("SELECT workspace,directory FROM attempts WHERE id=?", j.attempt).Scan(&name, &directory); err != nil {
+	var name, directory, ramDirectory string
+	if err = j.db.QueryRow("SELECT workspace,directory,ram_directory FROM attempts WHERE id=?", j.attempt).Scan(&name, &directory, &ramDirectory); err != nil {
 		return err
 	}
-	var dir *os.File
+	var dir, ramDir *os.File
 	var done, remaining, verifiedBytes int64
 	sizes := make([]int64, len(n.Files))
 	if directory != "" {
@@ -375,6 +416,22 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 		if actual != directory {
 			return errors.New("workspace replaced")
 		}
+		if ramDirectory != "" {
+			if ramRoot, _ := openRamRoot(j.db, false); ramRoot != nil {
+				defer ramRoot.Close()
+				ramDir, err = locate(ramRoot, name, ramDirectory)
+				if err != nil {
+					return err
+				}
+				if ramDir != nil {
+					defer ramDir.Close()
+				}
+			}
+		}
+	}
+	loadDir := dir
+	if ramDirectory != "" {
+		loadDir = ramDir
 	}
 	parts := make([]*part, len(n.Files))
 	defer func() {
@@ -384,12 +441,11 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 			}
 		}
 	}()
-	var ids []string
 	partial := false
 	for i, f := range n.Files {
 		p := newPart(i, len(f.Segments))
 		if dir != nil {
-			if p, err = j.load(dir, i, len(f.Segments)); err != nil {
+			if p, err = j.load(loadDir, i, len(f.Segments)); err != nil {
 				return err
 			}
 		}
@@ -425,9 +481,51 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 			return errors.New("file size overflow")
 		}
 		remaining += sizes[i]
-		for _, s := range f.Segments {
-			if p.done[s.Number-1].size == 0 {
-				ids = append(ids, s.ID)
+	}
+	deferred := deferParity(n, parts, cfg.rules(j.cat).KeepParity, j.dest != nil)
+	if j.dest != nil && j.digests != nil {
+		for _, f := range n.Files {
+			name := subjectName(f.Subject)
+			if strings.HasSuffix(strings.ToLower(name), ".par2") || obfuscatedYEnc.MatchString(name) {
+				j.hashOnFinish = true
+				break
+			}
+		}
+	}
+	collectIDs := func(skip []bool) ([]string, int64) {
+		var out []string
+		var total int64
+		for i, f := range n.Files {
+			if i < len(skip) && skip[i] {
+				continue
+			}
+			for _, s := range f.Segments {
+				total += s.Bytes
+				if !parts[i].complete && parts[i].done[s.Number-1].size == 0 {
+					out = append(out, s.ID)
+				}
+			}
+		}
+		return out, total
+	}
+	ids, targetBytes := collectIDs(deferred)
+	if ramDirectory != "" && ramDir == nil && done == 0 {
+		ramDirectory = ""
+		_, _ = j.db.Exec("UPDATE attempts SET ram_directory='' WHERE id=?", j.attempt)
+	}
+	if len(ids) == 0 && !partial {
+		if deferred != nil {
+			checkDir := dir
+			if ramDir != nil {
+				checkDir = ramDir
+			}
+			ok, err := j.parityUnneeded(ctx, checkDir, parts)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				deferred = nil
+				ids, targetBytes = collectIDs(nil)
 			}
 		}
 	}
@@ -437,31 +535,47 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 	if err = j.reserve("checking", remaining, done); err != nil {
 		return err
 	}
-	j.tracker.startJob(j.id, j.attempt, n.Bytes, verifiedBytes)
+	j.tracker.startJob(j.id, j.attempt, targetBytes, verifiedBytes)
 	j.resuming = false
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	client, err := cfg.connect(ctx)
+	j.timing = &downloadTiming{start: started}
+	if os.Getenv("NZBDUCK_FILE_TIMINGS") == "1" {
+		j.timing.files = make([]fileTiming, len(n.Files))
+	}
+	client, err := cfg.connect(ctx, j.timing)
 	if err != nil {
 		return err
 	}
+	defer j.timing.log(j)
 	defer client.Close()
 	if j.stats != nil {
 		defer func() { *j.stats = client.Stats() }()
 	}
 	if cfg.Precheck {
+		at := time.Now()
 		missing, err := precheck(ctx, client, ids)
-		if err != nil {
+		switch {
+		case errors.Is(err, errUnchecked):
+			// Slow STAT replies prove nothing, so download anyway.
+			// A failed BODY probes the outstanding articles again.
+			appendStageLog(j.db, j.attempt, "Precheck", "skipped: "+err.Error())
+		case err != nil:
 			return err
-		}
-		if len(missing) > 0 {
-			result := health(ctx, client, n, missing)
-			if _, ok := errors.AsType[repairCandidate](result); j.dest == nil || !ok {
-				return result
+		default:
+			if len(missing) > 0 {
+				result := health(ctx, client, n, missing)
+				if _, ok := errors.AsType[repairCandidate](result); j.dest == nil || !ok {
+					return result
+				}
+				j.missing = missing
+				if deferred != nil {
+					deferred = nil
+					j.tracker.setTotal(n.Bytes)
+				}
 			}
-			j.missing = missing
+			appendStageLog(j.db, j.attempt, "Precheck", fmt.Sprintf("checked %d articles, %d missing in %d ms", len(ids), len(missing), time.Since(at).Milliseconds()))
 		}
-		appendStageLog(j.db, j.attempt, "Precheck", fmt.Sprintf("checked %d articles, %d missing", len(ids), len(missing)))
 	}
 	if err = checkRoot(j.db, j.root); err != nil {
 		return err
@@ -501,65 +615,126 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 			return err
 		}
 	}
-	limit := newLimiter(cfg.RateLimit)
-	for i, f := range n.Files {
-		if parts[i].complete {
-			continue
-		}
-		remaining -= sizes[i]
-		if p := parts[i]; p.file != nil && sizes[i] > 0 {
-			if err = j.allocate(p.file, p.size, sizes[i], remaining, done); err != nil {
-				return err
+	if ramDir == nil && done == 0 && j.dest != nil && currentBoot() != "" {
+		rules := cfg.rules(j.cat)
+		hasArchive := false
+		for _, f := range n.Files {
+			if archiveName.MatchString(subjectName(f.Subject)) {
+				hasArchive = true
+				break
 			}
-			done += sizes[i]
 		}
-		size, err := j.writeFile(ctx, fetcher{client, cfg.inflight(), limit}, dir, parts[i], f.Segments, remaining, done)
-		if lost, ok := errors.AsType[missingArticle](err); ok {
-			// BODY can fail after a successful STAT or with pre-check off.
-			// Probe only outstanding articles. A provider outage proves nothing.
-			var pending []string
-			for k := i; k < len(n.Files); k++ {
-				if parts[k].complete {
-					continue
-				}
-				for _, s := range n.Files[k].Segments {
-					if s.ID != lost.ID && parts[k].done[s.Number-1].size == 0 {
-						pending = append(pending, s.ID)
+		if hasArchive && !rules.KeepArchives && !rules.KeepParity && ((cfg.RAMCacheBytes != nil && *cfg.RAMCacheBytes > 0) || (cfg.RAMCacheBytes == nil && n.Bytes >= 16<<20)) {
+			if rr, _ := openRamRoot(j.db, true); rr != nil {
+				defer rr.Close()
+				if budget := ramBudget(rr, cfg.RAMCacheBytes); budget > 0 && n.Bytes+(64<<20) <= budget {
+					if mkErr := unix.Mkdirat(int(rr.Fd()), name, 0700); mkErr == nil || errors.Is(mkErr, unix.EEXIST) {
+						if rd, oErr := openChild(rr, name, unix.O_DIRECTORY, 0); oErr == nil {
+							if rid, idErr := dirIdentity(rd); idErr == nil {
+								if _, dbErr := j.db.Exec("UPDATE attempts SET ram_directory=? WHERE id=?", rid, j.attempt); dbErr == nil {
+									ramDir, ramDirectory = rd, rid
+									defer ramDir.Close()
+								} else {
+									rd.Close()
+								}
+							} else {
+								rd.Close()
+							}
+						}
 					}
 				}
-			}
-			missing, checkErr := precheck(ctx, client, pending)
-			if checkErr != nil {
-				return checkErr
-			}
-			missing[lost.ID] = true
-			for id := range j.missing {
-				missing[id] = true
-			}
-			result := health(ctx, client, n, missing)
-			if _, ok := errors.AsType[repairCandidate](result); ok && j.dest != nil {
-				j.missing = missing
-				if sizes[i] > 0 && parts[i].file != nil && parts[i].allocated == 0 {
-					done += j.round(parts[i].size)
+				if ramDir == nil {
+					_ = os.Remove(rr.Name())
 				}
-				size, err = j.writeFile(ctx, fetcher{client, cfg.inflight(), limit}, dir, parts[i], f.Segments, remaining, done)
-			} else if !errors.Is(result, errCoverage) {
-				return result
 			}
-		}
-		if err != nil {
-			return fmt.Errorf("file %d: %w", i+1, err)
-		}
-		done += size
-		if err = failpoint("file-done"); err != nil {
-			return err
 		}
 	}
-	appendStageLog(j.db, j.attempt, "Download", fmt.Sprintf("fetched %d files (%d bytes)", len(n.Files), n.Bytes))
+	writeDir := dir
+	if ramDir != nil {
+		writeDir = ramDir
+		j.timing.ram = true
+	}
+	fetch := fetcher{client, cfg.inflight(), cfg.activeFiles(), newLimiter(cfg.RateLimit)}
+	skipped := 0
+	for {
+		err = j.writeFiles(ctx, fetch, writeDir, parts, n, deferred, sizes, &remaining, &done)
+		if err == nil {
+			if deferred == nil {
+				break
+			}
+			ok, perr := j.parityUnneeded(ctx, writeDir, parts)
+			if perr != nil {
+				return perr
+			}
+			if ok {
+				for _, skip := range deferred {
+					if skip {
+						skipped++
+					}
+				}
+				j.timing.paritySkipped = skipped
+				break
+			}
+			deferred = nil
+			j.tracker.setTotal(n.Bytes)
+			continue
+		}
+		lost, ok := errors.AsType[missingArticle](err)
+		if !ok {
+			break
+		}
+		if deferred != nil {
+			deferred = nil
+			j.tracker.setTotal(n.Bytes)
+		}
+		// BODY can fail after a successful STAT or with pre-check off.
+		// Probe only outstanding articles. A provider outage proves nothing.
+		var pending []string
+		for k, f := range n.Files {
+			if parts[k].complete {
+				continue
+			}
+			for _, s := range f.Segments {
+				if s.ID != lost.ID && parts[k].done[s.Number-1].size == 0 {
+					pending = append(pending, s.ID)
+				}
+			}
+		}
+		missing, checkErr := precheck(ctx, client, pending)
+		if checkErr != nil {
+			return checkErr
+		}
+		missing[lost.ID] = true
+		for id := range j.missing {
+			missing[id] = true
+		}
+		result := health(ctx, client, n, missing)
+		if _, ok := errors.AsType[repairCandidate](result); ok && j.dest != nil {
+			j.missing = missing
+			continue
+		}
+		if !errors.Is(result, errCoverage) {
+			return result
+		}
+		break
+	}
+	if err != nil {
+		return err
+	}
+	if skipped > 0 {
+		appendStageLog(j.db, j.attempt, "Download", fmt.Sprintf("fetched %d files (%d bytes, skipped %d unused parity files)", len(n.Files)-skipped, targetBytes, skipped))
+	} else {
+		appendStageLog(j.db, j.attempt, "Download", fmt.Sprintf("fetched %d files (%d bytes)", len(n.Files), n.Bytes))
+	}
 	return j.reserve("verifying", 0, done)
 }
 
-// precheck returns the articles that every provider reports missing.
+// errUnchecked reports a pre-check that slow or failing providers cut short.
+var errUnchecked = errors.New("NNTP pre-check incomplete, check connectivity")
+
+// precheck returns the articles that every provider reports missing. A
+// refused login or certificate fails it. Any other provider error leaves
+// the articles unchecked.
 func precheck(ctx context.Context, c *nntppool.Client, ids []string) (map[string]bool, error) {
 	missing := map[string]bool{}
 	// Bound each pipeline batch so a provider outage cannot stall the queue.
@@ -572,13 +747,13 @@ func precheck(ctx context.Context, c *nntppool.Client, ids []string) (map[string
 				missing[r.MessageID] = true
 			} else if r.Err != nil {
 				cancel()
-				return nil, providerError("NNTP pre-check failed, check connectivity", r.Err)
+				return nil, cmp.Or(ctx.Err(), providerRefusal(r.Err), errUnchecked)
 			}
 			count++
 		}
 		cancel()
 		if count != len(batch) {
-			return nil, errors.New("NNTP pre-check incomplete")
+			return nil, cmp.Or(ctx.Err(), errUnchecked)
 		}
 		ids = ids[len(batch):]
 	}
@@ -588,16 +763,21 @@ func precheck(ctx context.Context, c *nntppool.Client, ids []string) (map[string
 // providerError names what the owner must fix when a provider refuses
 // service, or summary otherwise. The job holds for a retry either way and
 // the error never counts as a failure.
+func providerError(summary string, err error) error {
+	return cmp.Or(providerRefusal(err), errors.New(summary))
+}
+
+// providerRefusal names a rejected certificate or login, or returns nil.
 // ponytail: nntppool v5.0.2 keeps its AUTHINFO error type unexported, so its
 // message identifies it. Match a typed error once upstream exports one.
-func providerError(summary string, err error) error {
+func providerRefusal(err error) error {
 	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
 		return errors.New("NNTP TLS certificate rejected, check the server name or trust its CA with SSL_CERT_FILE")
 	}
 	if strings.Contains(err.Error(), "nntp auth: ") {
 		return errors.New("NNTP authentication rejected, check username and password")
 	}
-	return errors.New(summary)
+	return nil
 }
 
 func dirIdentity(f *os.File) (string, error) {

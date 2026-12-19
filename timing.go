@@ -1,0 +1,71 @@
+package main
+
+import (
+	"crypto/tls"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type fileTiming struct {
+	place, create, checkpoint                      time.Duration
+	finish, sync, rename, dirSync, stat, hash, sql time.Duration
+}
+
+// Writer owns wait/place/create*/checkpoint*/finishWait and files[i].{place,create,checkpoint}.
+// Single finisher owns finish* and files[i].{finish,sync,rename,dirSync,stat,hash,sql}.
+// Single dispatcher updates slotWait and fileWait via atomic.
+// TLS and first payload callbacks run on the pool's reader and dial goroutines.
+type downloadTiming struct {
+	start                                                                      time.Time
+	mu                                                                         sync.Mutex
+	tlsMS                                                                      []int64
+	first                                                                      time.Duration
+	once                                                                       sync.Once
+	slotWait, fileWait                                                         atomic.Int64
+	wait, place, create, checkpoint, finish, finishWait                        time.Duration
+	createReserve, createAlloc, createLink                                     time.Duration
+	finishSync, finishRename, finishDirSync, finishStat, finishHash, finishSQL time.Duration
+	parityCheck                                                                time.Duration
+	checkpoints, paritySkipped                                                 int
+	ram                                                                        bool
+	files                                                                      []fileTiming
+}
+
+func (t *downloadTiming) verified(tls.ConnectionState) error {
+	t.mu.Lock()
+	t.tlsMS = append(t.tlsMS, time.Since(t.start).Milliseconds())
+	t.mu.Unlock()
+	return nil
+}
+
+func (t *downloadTiming) log(j download) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ramp := "none"
+	if n := len(t.tlsMS); n > 0 {
+		ramp = fmt.Sprintf("%d first/median/last_ms=%d/%d/%d", n, t.tlsMS[0], t.tlsMS[n/2], t.tlsMS[n-1])
+	}
+	var perFile strings.Builder
+	if len(t.files) > 0 {
+		perFile.WriteString(" file_us(index/place/create/checkpoint/finish/sync/rename/dirsync/stat/sql)=")
+		for i, f := range t.files {
+			fmt.Fprintf(&perFile, "%d/%d/%d/%d/%d/%d/%d/%d/%d/%d,", i+1,
+				f.place.Microseconds(), f.create.Microseconds(), f.checkpoint.Microseconds(),
+				f.finish.Microseconds(), f.sync.Microseconds(), f.rename.Microseconds(),
+				f.dirSync.Microseconds(), f.stat.Microseconds(), f.sql.Microseconds())
+		}
+	}
+	appendStageLog(j.db, j.attempt, "Timing", fmt.Sprintf(
+		"download_ms=%d first_payload_ms=%d tls=%s wait_us=%d slot_wait_us=%d file_wait_us=%d place_us=%d create_us=%d create_split_us(reserve/alloc/link)=%d/%d/%d checkpoints=%d checkpoint_us=%d finish_us=%d finish_wait_us=%d finish_split_us(sync/rename/dirsync/stat/sql)=%d/%d/%d/%d/%d finish_hash_us=%d parity_check_us=%d parity_skipped=%d ram=%t%s",
+		time.Since(t.start).Milliseconds(), t.first.Milliseconds(), ramp,
+		t.wait.Microseconds(), time.Duration(t.slotWait.Load()).Microseconds(), time.Duration(t.fileWait.Load()).Microseconds(),
+		t.place.Microseconds(), t.create.Microseconds(),
+		t.createReserve.Microseconds(), t.createAlloc.Microseconds(), t.createLink.Microseconds(),
+		t.checkpoints, t.checkpoint.Microseconds(), t.finish.Microseconds(), t.finishWait.Microseconds(),
+		t.finishSync.Microseconds(), t.finishRename.Microseconds(), t.finishDirSync.Microseconds(), t.finishStat.Microseconds(), t.finishSQL.Microseconds(),
+		t.finishHash.Microseconds(), t.parityCheck.Microseconds(), t.paritySkipped, t.ram,
+		perFile.String()))
+}
