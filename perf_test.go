@@ -109,6 +109,46 @@ func TestProfileDownload(t *testing.T) {
 	fmt.Printf("decoded=%d published=%d stages=%s\n", decoded, published, stages)
 }
 
+// TestProfileExtract posts the archives in NZBDUCK_PROFILE_EXTRACT on the
+// mock server, runs them as one job with its work root under
+// NZBDUCK_PROFILE_DISK, and prints where extraction spent its time. It
+// measures and checks nothing.
+func TestProfileExtract(t *testing.T) {
+	src, disk := os.Getenv("NZBDUCK_PROFILE_EXTRACT"), os.Getenv("NZBDUCK_PROFILE_DISK")
+	if src == "" || disk == "" {
+		t.Skip("requires NZBDUCK_PROFILE_EXTRACT (archives) and NZBDUCK_PROFILE_DISK")
+	}
+	base, err := os.MkdirTemp(disk, "nzbduck-extract-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(base)
+	e := newEnvAt(t, base, filepath.Join(base, "root"))
+	e.call("discard", "1")
+	e.bind("movies")
+	paths, err := filepath.Glob(filepath.Join(src, "*"))
+	e.must(err)
+	var files []string
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		e.must(err)
+		var sizes []int
+		for left := len(data); left > 0; left -= min(left, 700_000) {
+			sizes = append(sizes, min(left, 700_000))
+		}
+		files = append(files, e.nntp.post(filepath.Base(p), data, sizes...))
+	}
+	id := e.post("movies", files...)
+	e.call("fetch", id)
+	var raw string
+	e.must(e.db().QueryRow("SELECT stage_log FROM attempts WHERE job=? ORDER BY id DESC LIMIT 1", id).Scan(&raw))
+	for _, line := range strings.Split(raw, "},{") {
+		if strings.Contains(line, "extract_ms") || strings.Contains(line, `"Extract"`) {
+			fmt.Println(line)
+		}
+	}
+}
+
 func TestProfileAccounting(t *testing.T) {
 	a := newAPIEnv(t, false)
 	d := a.daemon

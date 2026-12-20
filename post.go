@@ -45,6 +45,8 @@ type processing struct {
 	created      []*os.File
 	count        int
 	expanded     int64
+	// extract, while archives unpack, splits where the time goes.
+	extract *extractTiming
 }
 
 func validName(name string) bool {
@@ -266,9 +268,15 @@ func (p *processing) store(name string, size int64, stage string, write func(*os
 	if need > p.remaining {
 		return f, errors.New("post-processing reservation underflow")
 	}
+	t := p.extract
+	if stage != "extracting" || t == nil {
+		t = &extractTiming{}
+	}
+	at := time.Now()
 	if err := p.budget(stage, p.remaining, p.copyBytes); err != nil {
 		return f, err
 	}
+	t.budget += time.Since(at)
 	var err error
 	f.file, err = openChild(p.dir, ".", unix.O_TMPFILE|unix.O_RDWR, 0600)
 	if err != nil {
@@ -276,20 +284,28 @@ func (p *processing) store(name string, size int64, stage string, write func(*os
 	}
 	defer f.file.Close()
 	if size > 0 {
+		at = time.Now()
 		if err = unix.Fallocate(int(f.file.Fd()), 0, 0, size); err != nil {
 			return f, err
 		}
+		t.fallocate += time.Since(at)
 	}
 	p.remaining -= need
+	at = time.Now()
 	if err = p.budget(stage, p.remaining, p.copyBytes); err != nil {
 		return f, err
 	}
+	t.budget += time.Since(at)
 	if err = write(f.file); err != nil {
 		return f, err
 	}
+	at = time.Now()
 	if err = f.file.Sync(); err != nil {
 		return f, err
 	}
+	t.fsync += time.Since(at)
+	t.members++
+	t.bytes += size
 	f.identity, _, err = fileIdentity(f.file)
 	if err != nil {
 		return f, err
@@ -298,12 +314,14 @@ func (p *processing) store(name string, size int64, stage string, write func(*os
 	if _, err = p.db.Exec(`INSERT OR REPLACE INTO files(attempt,idx,name,identity,size,complete) VALUES(?,?,?,?,?,1)`, p.attempt, idx, name, f.identity, size); err != nil {
 		return f, err
 	}
+	at = time.Now()
 	if err = unix.Linkat(int(f.file.Fd()), "", int(p.dir.Fd()), partName(idx), unix.AT_EMPTY_PATH); err != nil {
 		return f, fmt.Errorf("link %s: %w", partName(idx), err)
 	}
 	if err = p.dir.Sync(); err != nil {
 		return f, err
 	}
+	t.link += time.Since(at)
 	// O_TMPFILE descriptors retain an anonymous /proc name after linkat.
 	// Reopen the link for bubblewrap's descriptor validation on nested archives.
 	f.file, err = openChild(p.dir, partName(idx), unix.O_RDONLY, 0)
@@ -435,10 +453,15 @@ func (p *processing) run() error {
 	if p.pp < 2 {
 		appendStageLog(p.db, p.attempt, "Extract", fmt.Sprintf("skipped: post-processing mode %d keeps archives packed", p.pp))
 	} else {
+		p.extract = &extractTiming{start: at}
 		if files, err = p.unpack(unpackInputs, 0); err != nil {
 			return err
 		}
 		appendStageLog(p.db, p.attempt, "Extract", fmt.Sprintf("prepared %d files in %d ms", len(files), time.Since(at).Milliseconds()))
+		if p.extract.members > 0 {
+			appendStageLog(p.db, p.attempt, "Timing", p.extract.String())
+		}
+		p.extract = nil
 	}
 	files, err = p.classify(files)
 	if err != nil {

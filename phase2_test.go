@@ -1002,6 +1002,12 @@ func TestSeqVolumeAndObfuscatedRepair(t *testing.T) {
 				if e.read(filepath.Join(out, "example", "ObfFilm.2026.mkv")) != string(videoData) {
 					t.Fatal("extracted content mismatch")
 				}
+				// Extraction logs where its time went, member by member.
+				var stages string
+				e.must(e.db().QueryRow("SELECT stage_log FROM attempts WHERE job=?", id).Scan(&stages))
+				if !strings.Contains(stages, fmt.Sprintf("members=1 bytes=%d", len(videoData))) || !strings.Contains(stages, "sync_range_ms=") {
+					t.Fatalf("no extraction timing in %s", stages)
+				}
 			})
 		}
 	})

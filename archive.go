@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var archiveName = regexp.MustCompile(`(?i)\.(rar|r\d\d|7z|zip|tar|gz|bz2|xz|7z\.\d{3}|zip\.\d{3})$`)
@@ -187,6 +188,9 @@ func (p *processing) unpack(files []payload, depth int) ([]payload, error) {
 		// The tool runner reports a refused password as errPassword.
 		listing := func(input string) (int, error) {
 			buf.Reset()
+			if p.extract != nil {
+				defer func(at time.Time) { p.extract.list += time.Since(at) }(time.Now())
+			}
 			_, code, err := p.tool(tool, list, files, input, &limitedOutput{w: &buf, left: 8 << 20}, 0)
 			if errors.Is(err, errPassword) {
 				return 11, nil
@@ -268,7 +272,7 @@ func (p *processing) unpack(files []payload, depth int) ([]payload, error) {
 		for _, entry := range entries {
 			// Flatten validated member paths. classify refuses basename collisions.
 			child, err := p.store(path.Base(entry.name), entry.size, "extracting", func(dst *os.File) error {
-				stream := &limitedOutput{w: dst, left: entry.size}
+				stream := &limitedOutput{w: dst, left: entry.size, timing: p.extract}
 				_, code, err := p.tool(tool, append(extract, entry.name), files, input, stream, 0)
 				if err != nil {
 					return err

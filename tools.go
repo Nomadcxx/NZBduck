@@ -68,6 +68,8 @@ type limitedOutput struct {
 	written int64
 	synced  int64
 	err     error
+	// timing, when set, receives the time spent writing and flushing.
+	timing *extractTiming
 }
 
 func (o *limitedOutput) Write(data []byte) (int, error) {
@@ -75,12 +77,20 @@ func (o *limitedOutput) Write(data []byte) (int, error) {
 		o.err = failure{"tool output exceeds declared limit"}
 		return 0, o.err
 	}
+	at := time.Now()
 	n, err := o.w.Write(data)
+	if o.timing != nil {
+		o.timing.write += time.Since(at)
+	}
 	o.left -= int64(n)
 	o.written += int64(n)
 	if f, ok := o.w.(*os.File); ok && err == nil {
 		if o.written-o.synced >= writebackChunk {
+			at = time.Now()
 			_ = unix.SyncFileRange(int(f.Fd()), o.synced, o.written-o.synced, unix.SYNC_FILE_RANGE_WRITE)
+			if o.timing != nil {
+				o.timing.syncRange += time.Since(at)
+			}
 			o.synced = o.written
 		}
 		err = failpoint("extracting-member")
@@ -161,6 +171,7 @@ func (p *processing) tool(binary string, args []string, files []payload, input s
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error { return unix.Kill(-cmd.Process.Pid, unix.SIGKILL) }
 	cmd.WaitDelay = 3 * time.Second
+	started := time.Now()
 	if err := cmd.Start(); err != nil {
 		return nil, -1, err
 	}
@@ -169,8 +180,12 @@ func (p *processing) tool(binary string, args []string, files []payload, input s
 		copyDone = make(chan struct{})
 		go func() {
 			defer close(copyDone)
+			var src io.Reader = pipe
+			if streamOut.timing != nil {
+				src = &timedReader{r: pipe, since: started, t: streamOut.timing}
+			}
 			buf := make([]byte, 256<<10)
-			if _, err := io.CopyBuffer(streamOut, pipe, buf); err != nil {
+			if _, err := io.CopyBuffer(streamOut, src, buf); err != nil {
 				cmd.Cancel()
 			}
 		}()

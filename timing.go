@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/tls"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,4 +70,50 @@ func (t *downloadTiming) log(j download) {
 		t.finishSync.Microseconds(), t.finishRename.Microseconds(), t.finishDirSync.Microseconds(), t.finishStat.Microseconds(), t.finishSQL.Microseconds(),
 		t.finishHash.Microseconds(), t.parityCheck.Microseconds(), t.paritySkipped, t.retries.Load(), t.ram,
 		perFile.String()))
+}
+
+// extractTiming splits archive extraction between the tool and the disk.
+// Members extract one at a time; a member's copy goroutine finishes before
+// the tool runner returns, so no field needs a lock.
+type extractTiming struct {
+	start                                 time.Time
+	members, bytes                        int64
+	firstByte, readWait, write, syncRange time.Duration
+	fsync, fallocate, link, list, budget  time.Duration
+}
+
+func (t *extractTiming) String() string {
+	total := time.Since(t.start)
+	rate := 0.0
+	if total > 0 {
+		rate = float64(t.bytes) / (1 << 20) / total.Seconds()
+	}
+	return fmt.Sprintf("extract_ms=%d members=%d bytes=%d mib_s=%.0f first_byte_ms=%d read_wait_ms=%d write_ms=%d sync_range_ms=%d fsync_ms=%d fallocate_ms=%d link_ms=%d list_ms=%d budget_ms=%d",
+		total.Milliseconds(), t.members, t.bytes, rate, t.firstByte.Milliseconds(), t.readWait.Milliseconds(), t.write.Milliseconds(),
+		t.syncRange.Milliseconds(), t.fsync.Milliseconds(), t.fallocate.Milliseconds(), t.link.Milliseconds(), t.list.Milliseconds(),
+		t.budget.Milliseconds())
+}
+
+// timedReader charges the wait for a member's first bytes, which covers
+// starting the sandbox and the tool, to firstByte and later waits to
+// readWait. It also hides the pipe's WriteTo, so copies use the caller's
+// buffer.
+type timedReader struct {
+	r       io.Reader
+	since   time.Time
+	started bool
+	t       *extractTiming
+}
+
+func (r *timedReader) Read(b []byte) (int, error) {
+	at := time.Now()
+	n, err := r.r.Read(b)
+	switch {
+	case r.started:
+		r.t.readWait += time.Since(at)
+	case n > 0:
+		r.started = true
+		r.t.firstByte += time.Since(r.since)
+	}
+	return n, err
 }
