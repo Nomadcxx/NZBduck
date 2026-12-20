@@ -256,7 +256,8 @@ func (m *mockNNTP) hitMaxConns() bool {
 type mockPost struct {
 	header string
 	data   []byte
-	after  int // parts that follow this one
+	after  int  // parts that follow this one
+	badCRC bool // serve a trailer whose CRC does not match the data
 }
 
 // serveNNTP answers STAT and BODY for the sample NZB on loopback. Each decoded
@@ -349,8 +350,12 @@ func (m *mockNNTP) handle(conn net.Conn) {
 					encoded = append(encoded, '=', c+64)
 				}
 			}
+			crc := crc32.ChecksumIEEE(post.data)
+			if post.badCRC {
+				crc ^= 1
+			}
 			fmt.Fprintf(conn, "222 0 %s\r\n=ybegin %s\r\n%s\r\n=yend size=%d pcrc32=%08x\r\n.\r\n",
-				id, post.header, encoded, len(post.data), crc32.ChecksumIEEE(post.data))
+				id, post.header, encoded, len(post.data), crc)
 			continue
 		}
 		text := "abc"

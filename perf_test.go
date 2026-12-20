@@ -1368,7 +1368,39 @@ func TestPerArticleObfuscatedYEncAndPAR2(t *testing.T) {
 		}
 	})
 
-	t.Run("non_obfuscated_name_mismatch_still_rejected", func(t *testing.T) {
+	// A served article that is damaged never reaches the file. PAR2 rebuilds
+	// it as it would a missing one, instead of the job retrying the same bad
+	// article until it waits for the owner.
+	t.Run("damaged_article_repaired_by_par2", func(t *testing.T) {
+		e := newEnv(t)
+		out := e.bind("movies")
+		e.call("discard", "1")
+		e.configure("precheck=false")
+		dir := t.TempDir()
+		name := "Film.2024.mkv"
+		data := bytes.Repeat([]byte("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"), 128)
+		e.must(os.WriteFile(filepath.Join(dir, name), data, 0600))
+		e.tool(dir, "par2", "c", "-q", "-t1", "-s64", "-c24", "-n1", "set.par2", name)
+		files := []string{postPerSeg(e.nntp, name, []string{name, name, name, name}, data, []int{1024, 1024, 1024, 1024}, nil)}
+		post, _ := e.nntp.posts.Load("<" + name + ".2@obf.test>")
+		bad := post.(mockPost)
+		bad.badCRC = true
+		e.nntp.posts.Store("<"+name+".2@obf.test>", bad)
+		paths, err := filepath.Glob(filepath.Join(dir, "*.par2"))
+		e.must(err)
+		for _, p := range paths {
+			b := []byte(e.read(p))
+			files = append(files, postPerSeg(e.nntp, filepath.Base(p), []string{filepath.Base(p)}, b, []int{len(b)}, nil))
+		}
+		id := e.post("movies", files...)
+		e.call("fetch", id)
+		if e.read(filepath.Join(out, "example", name)) != string(data) {
+			t.Fatal("repaired content mismatch")
+		}
+	})
+
+	// Without PAR2 the damaged article fails the job with a reason.
+	t.Run("non_obfuscated_name_mismatch_is_damaged", func(t *testing.T) {
 		e := newEnv(t)
 		e.bind("movies")
 		e.call("discard", "1")
@@ -1377,12 +1409,13 @@ func TestPerArticleObfuscatedYEncAndPAR2(t *testing.T) {
 			[]string{"movie.part01.rar", "movie.part02.rar"},
 			[]byte("0123456789abcdef"), []int{8, 8}, nil)
 		id := e.post("movies", f)
-		if err := e.try("fetch", id); err == nil || !strings.Contains(err.Error(), "inconsistent yEnc file name") {
-			t.Fatalf("expected inconsistent yEnc file name error, got %v", err)
+		if err := e.try("fetch", id); err == nil || !strings.Contains(err.Error(), "arrived damaged (1 damaged)") {
+			t.Fatalf("expected a damaged-article failure, got %v", err)
 		}
 	})
 
-	t.Run("size_mismatch_still_rejected", func(t *testing.T) {
+	// The obfuscated file is incomplete and unprotected, so nothing publishes.
+	t.Run("size_mismatch_is_damaged", func(t *testing.T) {
 		e := newEnv(t)
 		e.bind("movies")
 		e.call("discard", "1")
@@ -1391,8 +1424,8 @@ func TestPerArticleObfuscatedYEncAndPAR2(t *testing.T) {
 			[]string{"obfsize1rand00000000000000000000", "obfsize2rand00000000000000000000", "obfsize3rand00000000000000000000"},
 			[]byte("0123456789abcdef01234567"), []int{8, 8, 8}, []int{24, 32, 24})
 		id := e.post("movies", f)
-		if err := e.try("fetch", id); err == nil || !strings.Contains(err.Error(), "inconsistent yEnc file size") {
-			t.Fatalf("expected inconsistent yEnc file size error, got %v", err)
+		if _, ok := errors.AsType[failure](e.try("fetch", id)); !ok {
+			t.Fatal("expected the job to fail")
 		}
 	})
 }

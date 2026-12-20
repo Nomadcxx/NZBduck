@@ -487,10 +487,10 @@ func (j download) writeFiles(ctx context.Context, f fetcher, dir *os.File, parts
 			}
 		}
 		if err != nil {
-			if lost, ok := errors.AsType[missingArticle](err); ok {
+			if lost, damaged, ok := j.lostArticle(err); ok {
 				if j.missing != nil && j.dest != nil {
 					j.missing[lost.ID] = true
-					if err := j.short.add(lost.ID); err != nil {
+					if err := j.short.lose(lost.ID, damaged); err != nil {
 						return err
 					}
 					gap[r.idx] = true
@@ -585,7 +585,7 @@ func (j download) place(dir *os.File, p *part, r fetched, total int, sizes []int
 	}
 	m := r.m
 	if m.FileSize > int64(total)*maxArticle || (m.Total != 0 && m.Total != int64(total)) {
-		return fmt.Errorf("invalid yEnc data or CRC at segment %d", r.s.Number)
+		return damagedArticle{r.s, "invalid yEnc data or CRC"}
 	}
 	if p.file == nil {
 		*remaining -= sizes[p.idx]
@@ -605,10 +605,10 @@ func (j download) place(dir *os.File, p *part, r fetched, total int, sizes []int
 		*done += allocated
 	} else {
 		if p.size != m.FileSize {
-			return fmt.Errorf("inconsistent yEnc file size at segment %d", r.s.Number)
+			return damagedArticle{r.s, "inconsistent yEnc file size"}
 		}
 		if p.name != m.FileName && (!obfuscatedYEnc.MatchString(p.name) || !obfuscatedYEnc.MatchString(m.FileName) || !validName(m.FileName)) {
-			return fmt.Errorf("inconsistent yEnc file name at segment %d", r.s.Number)
+			return damagedArticle{r.s, "inconsistent yEnc file name"}
 		}
 		if sizes[p.idx] > 0 {
 			need := sizes[p.idx]
@@ -622,7 +622,7 @@ func (j download) place(dir *os.File, p *part, r fetched, total int, sizes []int
 	}
 	at := span{m.PartBegin, m.PartSize}
 	if !p.fits(r.s.Number, at) {
-		return fmt.Errorf("yEnc offset does not fit at segment %d", r.s.Number)
+		return damagedArticle{r.s, "yEnc offset does not fit"}
 	}
 	if err := failpoint("before-write"); err != nil {
 		return err
@@ -709,6 +709,30 @@ func (m missingArticle) Error() string {
 	return fmt.Sprintf("article unavailable at segment %d, repair coverage unknown", m.Number)
 }
 
+// damagedArticle means a provider served the article but its data is
+// unusable: a bad CRC, a broken yEnc header, or parts that belong elsewhere.
+// It never reaches the file.
+type damagedArticle struct {
+	segment
+	why string
+}
+
+func (d damagedArticle) Error() string { return fmt.Sprintf("%s at segment %d", d.why, d.Number) }
+
+// lostArticle reports the segment an error proves unusable: one every
+// provider lacks or, for a job with a destination, one served too damaged to
+// use. Either way repair decides. A job without a destination holds on a
+// damaged article instead.
+func (j download) lostArticle(err error) (s segment, damaged, ok bool) {
+	if m, ok := errors.AsType[missingArticle](err); ok {
+		return m.segment, false, true
+	}
+	if d, ok := errors.AsType[damagedArticle](err); ok && j.dest != nil {
+		return d.segment, true, true
+	}
+	return segment{}, false, false
+}
+
 // fetchTries bounds BODY attempts for one segment. A dropped connection or
 // unanswered provider usually clears on another connection, so only an
 // error that outlasts every try holds the job.
@@ -755,10 +779,10 @@ func article(ctx context.Context, c *nntppool.Client, s segment, timing *downloa
 			return nntppool.YEncMeta{}, nil, ctx.Err()
 		}
 		if errors.Is(err, nntppool.ErrCRCMismatch) {
-			return nntppool.YEncMeta{}, nil, errors.New("article CRC mismatch")
+			return nntppool.YEncMeta{}, nil, damagedArticle{s, "article CRC mismatch"}
 		}
 		if errors.Is(err, nntppool.ErrArticleNotFound) {
-			return nntppool.YEncMeta{}, nil, missingArticle{s}
+			return nntppool.YEncMeta{}, nil, missingArticle{segment: s}
 		}
 		cause := err.Error()
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -769,7 +793,7 @@ func article(ctx context.Context, c *nntppool.Client, s segment, timing *downloa
 	m := body.YEnc
 	if body.Encoding != nntppool.EncodingYEnc || !body.CRCValid || m.FileSize <= 0 || m.PartSize != int64(buf.Len()) ||
 		m.PartSize <= 0 || m.PartBegin < 0 || m.PartBegin > m.FileSize-m.PartSize || (m.Part != 0 && m.Part != int64(s.Number)) {
-		return nntppool.YEncMeta{}, nil, fmt.Errorf("invalid yEnc data or CRC at segment %d", s.Number)
+		return nntppool.YEncMeta{}, nil, damagedArticle{s, "invalid yEnc data or CRC"}
 	}
 	return m, buf.Bytes(), nil
 }

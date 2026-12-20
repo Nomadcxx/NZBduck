@@ -747,7 +747,7 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 			j.tracker.setTotal(n.Bytes)
 			continue
 		}
-		lost, ok := errors.AsType[missingArticle](err)
+		lost, damaged, ok := j.lostArticle(err)
 		if !ok {
 			break
 		}
@@ -759,7 +759,7 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 		// downloads, at full speed, and lets PAR2 decide at the end. Probing
 		// every outstanding article first ran at a few dozen STATs a second.
 		if j.dest != nil {
-			if err := j.short.add(lost.ID); err != nil {
+			if err := j.short.lose(lost.ID, damaged); err != nil {
 				return err
 			}
 			if j.missing == nil {

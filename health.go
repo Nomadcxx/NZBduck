@@ -315,9 +315,9 @@ func health(ctx context.Context, c *nntppool.Client, n *nzb, missing map[string]
 // means archives and videos other than samples. A file whose name hides what
 // it is counts as possible recovery, never as payload.
 type shortfall struct {
-	articles       map[string]shortfallArticle // not yet known missing
-	lost, recovery int64
-	missing, total int
+	articles                map[string]shortfallArticle // not yet known missing
+	lost, recovery          int64
+	missing, damaged, total int
 }
 
 type shortfallArticle struct {
@@ -341,6 +341,17 @@ func newShortfall(n *nzb) *shortfall {
 	return s
 }
 
+// lose records one article as lost: missing from every provider, or served
+// too damaged to use.
+func (s *shortfall) lose(id string, damaged bool) error {
+	if s != nil && damaged {
+		if _, ok := s.articles[id]; ok {
+			s.damaged++
+		}
+	}
+	return s.add(id)
+}
+
 // add records articles every provider lacks. It fails the job as soon as
 // the release provably cannot be completed.
 func (s *shortfall) add(ids ...string) error {
@@ -360,13 +371,18 @@ func (s *shortfall) add(ids ...string) error {
 			s.recovery -= a.bytes
 		}
 	}
-	if s.missing > 0 && s.missing == s.total {
+	if s.missing > 0 && s.missing == s.total && s.damaged == 0 {
 		return failure{fmt.Sprintf("Every article was missing from your provider (%d of %d); the release has probably been removed.", s.missing, s.total)}
 	}
 	// NZB sizes include yEnc overhead, which differs slightly between files.
 	if s.lost > s.recovery+s.recovery/50 {
+		lost, recovery := formatBytesHuman(s.lost), formatBytesHuman(max(0, s.recovery))
+		if s.damaged > 0 {
+			return failure{fmt.Sprintf("Too much is missing to repair: %d of %d articles are gone from your provider or arrived damaged (%d damaged). The lost %s is more than the %s of PAR2 recovery data left in the release could rebuild.",
+				s.missing, s.total, s.damaged, lost, recovery)}
+		}
 		return failure{fmt.Sprintf("Too much is missing to repair: %d of %d articles are gone from your provider. The missing %s is more than the %s of PAR2 recovery data left in the release could rebuild, so it has probably been removed.",
-			s.missing, s.total, formatBytesHuman(s.lost), formatBytesHuman(max(0, s.recovery)))}
+			s.missing, s.total, lost, recovery)}
 	}
 	return nil
 }
