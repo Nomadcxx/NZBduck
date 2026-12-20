@@ -155,6 +155,28 @@ type serverConfig struct {
 	Plaintext   bool   `toml:"plaintext,omitempty" json:"plaintext"`
 	Retention   int    `toml:"retention,omitempty" json:"retention"`
 	Enabled     *bool  `toml:"enabled,omitempty" json:"enabled"`
+	// Retention (days) keeps older articles off this server while another
+	// server of its tier can serve them; nntppool never lets it strand one.
+	// Priority orders servers (0-99): the lowest value present is the main
+	// tier and the rest are backups, tried in order after a missing article.
+	// Unset follows Backup.
+	Priority *int `toml:"priority,omitempty" json:"priority"`
+	// QuotaBytes caps bytes per cycle. QuotaResetDay (1-31, UTC) starts each
+	// monthly cycle; 0 never resets, like a block account. ExpireDate
+	// (YYYY-MM-DD) is the last day the account works.
+	QuotaBytes    int64  `toml:"quota_bytes,omitempty" json:"quota_bytes"`
+	QuotaResetDay int    `toml:"quota_reset_day,omitempty" json:"quota_reset_day"`
+	ExpireDate    string `toml:"expire_date,omitempty" json:"expire_date"`
+}
+
+func (s serverConfig) priority() int {
+	switch {
+	case s.Priority != nil:
+		return *s.Priority
+	case s.Backup:
+		return 1
+	}
+	return 0
 }
 
 func (s serverConfig) isEnabled() bool {
@@ -185,6 +207,23 @@ type config struct {
 	// RateLimit caps download speed in bytes per second. Zero means none.
 	RateLimit        int64 `toml:"rate_limit_bytes"`
 	RateLimitPercent *int  `toml:"rate_limit_percent,omitempty"`
+	// DuplicateMode handles an NZB that repeats a queued or recently finished
+	// release: "off" (default), "ignore" (refuse it), "pause" or "fail".
+	DuplicateMode       string `toml:"duplicate_mode,omitempty"`
+	DuplicateWindowDays *int   `toml:"duplicate_window_days,omitempty"`
+	// UnwantedExtensions lists file types a release must not carry.
+	// UnwantedMode "reject" (default) fails the job; "delete" drops the files.
+	UnwantedExtensions []string `toml:"unwanted_extensions,omitempty"`
+	UnwantedMode       string   `toml:"unwanted_mode,omitempty"`
+	// IgnoreSamples "delete" drops sample videos even where extras are kept.
+	IgnoreSamples string `toml:"ignore_samples,omitempty"`
+	// Passwords are tried on encrypted archives before a job holds for one.
+	// Like server passwords, the API never returns them.
+	Passwords []string `toml:"passwords,omitempty"`
+	// History retention hides finished rows older than the days or beyond
+	// the newest count. Zero or unset keeps them.
+	HistoryRetentionDays  int `toml:"history_retention_days,omitempty"`
+	HistoryRetentionCount int `toml:"history_retention_count,omitempty"`
 	// RAMCacheBytes caps tmpfs staging for archived downloads. Nil auto-sizes; 0 disables.
 	RAMCacheBytes      *int64   `toml:"ram_cache_bytes,omitempty"`
 	FailureCap         *int     `toml:"failure_cap,omitempty"`
@@ -228,6 +267,33 @@ func (cfg config) effectiveRateLimit() int64 {
 		return 1
 	}
 	return eff
+}
+
+var extensionName = regexp.MustCompile(`^[A-Za-z0-9]{1,16}$`)
+
+// unwanted returns the unwanted extensions as lowercase ".ext" suffixes.
+func (cfg config) unwanted() []string {
+	out := make([]string, 0, len(cfg.UnwantedExtensions))
+	for _, ext := range cfg.UnwantedExtensions {
+		out = append(out, "."+strings.ToLower(strings.TrimPrefix(ext, ".")))
+	}
+	return out
+}
+
+func (cfg config) duplicateMode() string {
+	if cfg.DuplicateMode == "" {
+		return "off"
+	}
+	return cfg.DuplicateMode
+}
+
+// duplicateWindow is how many seconds of finished history duplicate
+// detection searches. Zero searches all of it.
+func (cfg config) duplicateWindow() int64 {
+	if cfg.DuplicateWindowDays == nil {
+		return 30 * 86400
+	}
+	return int64(*cfg.DuplicateWindowDays) * 86400
 }
 
 func (cfg config) hasEnabledNotificationEvent(event string) bool {
@@ -408,6 +474,39 @@ func validateConfig(cfg config) error {
 	if cfg.RateLimitPercent != nil && (*cfg.RateLimitPercent < 0 || *cfg.RateLimitPercent > 100) {
 		return errors.New("rate_limit_percent must be between 0 and 100")
 	}
+	switch cfg.DuplicateMode {
+	case "", "off", "ignore", "pause", "fail":
+	default:
+		return errors.New("duplicate_mode must be off, ignore, pause or fail")
+	}
+	if cfg.DuplicateWindowDays != nil && (*cfg.DuplicateWindowDays < 0 || *cfg.DuplicateWindowDays > 3650) {
+		return errors.New("duplicate_window_days must be between 0 and 3650")
+	}
+	if len(cfg.UnwantedExtensions) > 64 {
+		return errors.New("at most 64 unwanted_extensions are allowed")
+	}
+	for _, ext := range cfg.UnwantedExtensions {
+		if !extensionName.MatchString(strings.TrimPrefix(ext, ".")) {
+			return fmt.Errorf("unwanted extension %q must be 1-16 letters or digits", ext)
+		}
+	}
+	if cfg.UnwantedMode != "" && cfg.UnwantedMode != "reject" && cfg.UnwantedMode != "delete" {
+		return errors.New("unwanted_mode must be reject or delete")
+	}
+	if cfg.IgnoreSamples != "" && cfg.IgnoreSamples != "off" && cfg.IgnoreSamples != "delete" {
+		return errors.New("ignore_samples must be off or delete")
+	}
+	if len(cfg.Passwords) > 50 {
+		return errors.New("at most 50 saved passwords are allowed")
+	}
+	for _, pw := range cfg.Passwords {
+		if pw == "" || !validPassword(pw) {
+			return errors.New("saved passwords must be 1-1024 characters without control characters")
+		}
+	}
+	if cfg.HistoryRetentionDays < 0 || cfg.HistoryRetentionDays > 36500 || cfg.HistoryRetentionCount < 0 || cfg.HistoryRetentionCount > 100000 {
+		return errors.New("history_retention_days must be 0-36500 and history_retention_count 0-100000")
+	}
 	if cfg.FailureCap != nil && (*cfg.FailureCap < 0 || *cfg.FailureCap > 100) {
 		return errors.New("failure_cap must be between 0 and 100")
 	}
@@ -467,7 +566,8 @@ func validateConfig(cfg config) error {
 	}
 	for name, p := range cfg.Categories {
 		if !categoryName.MatchString(name) || p.WarnDays < 0 || p.WarnDays > 36500 || p.ExpireDays < 0 || p.ExpireDays > 36500 ||
-			p.WarnBytes < 0 || p.PasswordHours < 0 || p.PasswordHours > 720 || p.Priority < -1 || p.Priority > 1 {
+			p.WarnBytes < 0 || p.PasswordHours < 0 || p.PasswordHours > 720 || p.Priority < -1 || p.Priority > 1 ||
+			p.PPMode != nil && (*p.PPMode < 0 || *p.PPMode > 3) {
 			return errors.New("invalid category policy")
 		}
 		if p.Library != "" && (!filepath.IsAbs(p.Library) || filepath.Clean(p.Library) != p.Library || strings.ContainsAny(p.Library, "\r\n\x00")) {
@@ -487,12 +587,18 @@ func validateServer(i int, s serverConfig) error {
 	host, port, err := net.SplitHostPort(s.Address)
 	p, e := strconv.ParseUint(port, 10, 16)
 	if err != nil || host == "" || e != nil || p == 0 || s.Connections < 0 || s.Connections > maxConnections ||
-		s.Retention < 0 || s.Retention > 100000 ||
+		s.Retention < 0 || s.Retention > 100000 || s.Priority != nil && (*s.Priority < 0 || *s.Priority > 99) ||
+		s.QuotaBytes < 0 || s.QuotaResetDay < 0 || s.QuotaResetDay > 31 ||
 		strings.ContainsAny(s.Name+s.Username+s.Password, "\r\n\x00") || (s.Username == "") != (s.Password == "") {
 		return fmt.Errorf("invalid server %d in config.toml", i+1)
 	}
 	if s.Plaintext && s.Username != "" {
 		return errors.New("credentials require TLS")
+	}
+	if s.ExpireDate != "" {
+		if _, err := time.Parse(time.DateOnly, s.ExpireDate); err != nil {
+			return fmt.Errorf("server %d: expire_date must be YYYY-MM-DD", i+1)
+		}
 	}
 	return nil
 }

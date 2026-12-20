@@ -42,6 +42,37 @@ export interface QueueItem {
   cleanup?: string;
   warning?: string;
   attempt: number;
+  /** Effective post-processing mode 0-3 from the job or its category. */
+  pp: number;
+}
+
+export type PPMode = 0 | 1 | 2 | 3;
+
+export const PP_LABELS: Record<number, string> = {
+  0: 'Download only',
+  1: 'Download + repair',
+  2: 'Repair + unpack (keep archives)',
+  3: 'Repair + unpack + delete archives',
+};
+
+export interface JobFile {
+  index: number;
+  name: string;
+  bytes: number;
+  done_bytes: number;
+  status: 'queued' | 'downloading' | 'finished';
+  parity: boolean;
+}
+
+export interface StageEntry {
+  stage: string;
+  time: number;
+  message: string;
+}
+
+export interface JobFilesResponse {
+  files: JobFile[];
+  stage_log: StageEntry[];
 }
 
 export interface QueueResponse {
@@ -181,6 +212,16 @@ export interface ServerView {
   plaintext: boolean;
   retention: number;
   enabled: boolean;
+  priority: number;
+  quota_bytes: number;
+  quota_reset_day: number;
+  quota_used: number;
+  quota_cycle_start?: string;
+  expire_date: string;
+  /** Why downloads skip this server right now, if they do. */
+  unavailable?: string;
+  /** Live while a download runs. */
+  active_connections: number;
 }
 
 export interface CategoryPolicy {
@@ -196,6 +237,7 @@ export interface CategoryPolicy {
   priority: number;
   library: string;
   content?: 'any' | 'video' | 'audio';
+  pp_mode?: number;
 }
 
 export interface CategoryView {
@@ -226,6 +268,14 @@ export interface SettingsView {
   watch_category: string;
   allow_private_urls: string[] | null;
   auth_username: string;
+  duplicate_mode: 'off' | 'ignore' | 'pause' | 'fail';
+  duplicate_window_days: number;
+  unwanted_extensions: string[];
+  unwanted_mode: 'reject' | 'delete';
+  ignore_samples: 'off' | 'delete';
+  saved_password_count: number;
+  history_retention_days: number;
+  history_retention_count: number;
 }
 
 export interface StatsResponse {

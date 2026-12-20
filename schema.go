@@ -126,6 +126,11 @@ var migrations = []string{
 	// keeping power-loss safety: a reboot discards unsynced rows and refetches.
 	`ALTER TABLE files ADD COLUMN boot_id TEXT NOT NULL DEFAULT '';
 	ALTER TABLE attempts ADD COLUMN ram_directory TEXT NOT NULL DEFAULT ''`,
+
+	// A job's post-processing mode (NULL follows its category) and the hash
+	// of its article IDs, which duplicate detection compares.
+	`ALTER TABLE jobs ADD COLUMN pp INTEGER;
+	ALTER TABLE jobs ADD COLUMN nzb_hash TEXT NOT NULL DEFAULT ''`,
 }
 
 // Each step and its version number commit together. A client of the state

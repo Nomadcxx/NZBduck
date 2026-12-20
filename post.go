@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -33,10 +34,17 @@ type processing struct {
 	ramDir   *os.File
 	policy   policy
 	password string
-	inputs   []payload
-	created  []*os.File
-	count    int
-	expanded int64
+	// Switches from config. passwords are saved ones tried after the job's
+	// own; pp is the job's post-processing mode (see policy.PPMode).
+	unwanted     []string
+	dropUnwanted bool
+	dropSamples  bool
+	passwords    []string
+	pp           int
+	inputs       []payload
+	created      []*os.File
+	count        int
+	expanded     int64
 }
 
 func validName(name string) bool {
@@ -334,6 +342,15 @@ func (p *processing) classify(files []payload) ([]payload, error) {
 		isExtra := sample || extra.MatchString(f.name)
 		parity := f.parity || strings.HasSuffix(strings.ToLower(f.name), ".par2")
 		archive := archiveName.MatchString(f.name)
+		if ext := strings.ToLower(path.Ext(f.name)); !parity && slices.Contains(p.unwanted, ext) {
+			if p.dropUnwanted {
+				continue
+			}
+			return nil, failure{fmt.Sprintf("release contains an unwanted %s file", ext)}
+		}
+		if sample && p.dropSamples {
+			continue
+		}
 		if unsafeMedia.MatchString(f.name) {
 			if p.policy.Content == "video" {
 				return nil, failure{"category rejects executable or disc image"}
@@ -355,7 +372,7 @@ func (p *processing) classify(files []payload) ([]payload, error) {
 			return nil, errors.New("duplicate output filename, needs review")
 		}
 		names[f.name] = true
-		f.main = v || !*p.policy.VideoOnly && !subtitle.MatchString(f.name) && !archive && !parity && !isExtra
+		f.main = v || archive && p.pp < 2 || !*p.policy.VideoOnly && !subtitle.MatchString(f.name) && !archive && !parity && !isExtra
 		if f.main && f.size > 0 {
 			mains++
 		}
@@ -391,10 +408,14 @@ func (p *processing) run() error {
 		return err
 	}
 	at := time.Now()
-	if err = p.verify(); err != nil {
-		return err
+	if p.pp == 0 {
+		appendStageLog(p.db, p.attempt, "Verify", "skipped: post-processing mode 0 (download only)")
+	} else {
+		if err = p.verify(); err != nil {
+			return err
+		}
+		appendStageLog(p.db, p.attempt, "Verify", fmt.Sprintf("PAR2 verification complete in %d ms", time.Since(at).Milliseconds()))
 	}
-	appendStageLog(p.db, p.attempt, "Verify", fmt.Sprintf("PAR2 verification complete in %d ms", time.Since(at).Milliseconds()))
 	var unpackInputs []payload
 	for _, f := range p.inputs {
 		if f.partial && !isPAR2VolumeName(f.name) && !f.parity {
@@ -410,11 +431,15 @@ func (p *processing) run() error {
 		}
 	}
 	at = time.Now()
-	files, err := p.unpack(unpackInputs, 0)
-	if err != nil {
-		return err
+	files := unpackInputs
+	if p.pp < 2 {
+		appendStageLog(p.db, p.attempt, "Extract", fmt.Sprintf("skipped: post-processing mode %d keeps archives packed", p.pp))
+	} else {
+		if files, err = p.unpack(unpackInputs, 0); err != nil {
+			return err
+		}
+		appendStageLog(p.db, p.attempt, "Extract", fmt.Sprintf("prepared %d files in %d ms", len(files), time.Since(at).Milliseconds()))
 	}
-	appendStageLog(p.db, p.attempt, "Extract", fmt.Sprintf("prepared %d files in %d ms", len(files), time.Since(at).Milliseconds()))
 	files, err = p.classify(files)
 	if err != nil {
 		return err
@@ -437,7 +462,23 @@ var (
 
 func (j download) process(ctx context.Context, cfg config) error {
 	j.postStarted = time.Now()
-	p := processing{download: j, ctx: ctx, policy: cfg.rules(j.cat)}
+	p := processing{download: j, ctx: ctx, policy: cfg.rules(j.cat), unwanted: cfg.unwanted(),
+		dropUnwanted: cfg.UnwantedMode == "delete", dropSamples: cfg.IgnoreSamples == "delete", passwords: cfg.Passwords}
+	p.pp = *p.policy.PPMode
+	var pp sql.NullInt64
+	if err := j.db.QueryRow("SELECT pp FROM jobs WHERE id=?", j.id).Scan(&pp); err != nil {
+		return err
+	}
+	if pp.Valid {
+		p.pp = int(pp.Int64)
+	}
+	// Below full post-processing the archives are the payload.
+	if p.pp < 3 {
+		p.policy.KeepArchives = true
+	}
+	if p.pp == 0 {
+		p.policy.KeepParity = true
+	}
 	err := p.run()
 	p.close()
 	if err == nil {

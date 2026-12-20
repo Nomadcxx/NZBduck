@@ -50,7 +50,7 @@ func TestProfileDownload(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if os.Getenv("NZBDUCK_PROFILE_POOL") == "1" {
-		c, err := cfg.connect(ctx, nil)
+		c, err := cfg.connect(ctx, nil, nil)
 		must(err)
 		defer c.Close()
 		for _, pass := range []string{"cold", "warm"} {
@@ -153,7 +153,7 @@ func TestProfileAccounting(t *testing.T) {
 func TestArticleBuffers(t *testing.T) {
 	m := serveNNTP(t)
 	cfg := config{Servers: []serverConfig{{Address: m.addr, Plaintext: true, Connections: 1}}}
-	c, err := cfg.connect(t.Context(), nil)
+	c, err := cfg.connect(t.Context(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

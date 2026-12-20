@@ -417,6 +417,9 @@ func (w *worker) tidy(active int64) error {
 		if err := pruneRetainedNZBs(w.db, w.cfg.nzbRetentionDays()); err != nil {
 			w.log.Printf("prune retained NZBs: %v", err)
 		}
+		if err := pruneHistory(w.db, w.cfg.HistoryRetentionDays, w.cfg.HistoryRetentionCount); err != nil {
+			w.log.Printf("prune history: %v", err)
+		}
 		w.tidied = time.Now()
 	}
 	if err := applyRequests(w.db, w.root, w.cfg, active, w.post); err != nil {

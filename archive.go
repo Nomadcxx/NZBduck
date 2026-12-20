@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path"
 	"regexp"
@@ -131,6 +133,24 @@ func members(list string, rar bool) ([]member, error) {
 	return result, nil
 }
 
+// unlock tries each saved password with check and keeps the first it accepts.
+func (p *processing) unlock(check func(pw string) (bool, error)) (bool, error) {
+	return p.unlockFrom(p.passwords, check)
+}
+
+func (p *processing) unlockFrom(candidates []string, check func(pw string) (bool, error)) (bool, error) {
+	for _, pw := range candidates {
+		ok, err := check(pw)
+		if err != nil || ok {
+			if ok {
+				p.password = pw
+			}
+			return ok, err
+		}
+	}
+	return false, nil
+}
+
 func (p *processing) unpack(files []payload, depth int) ([]payload, error) {
 	seen := map[string]bool{}
 	for _, f := range files {
@@ -164,14 +184,34 @@ func (p *processing) unpack(files []payload, depth int) ([]payload, error) {
 			extract = []string{"p", "-inul", "-cfg-", "-@-", archive.name}
 		}
 		var buf bytes.Buffer
-		_, code, err := p.tool(tool, list, files, input, &limitedOutput{w: &buf, left: 8 << 20}, 0)
+		// The tool runner reports a refused password as errPassword.
+		listing := func(input string) (int, error) {
+			buf.Reset()
+			_, code, err := p.tool(tool, list, files, input, &limitedOutput{w: &buf, left: 8 << 20}, 0)
+			if errors.Is(err, errPassword) {
+				return 11, nil
+			}
+			return code, err
+		}
+		code, err := listing(input)
 		if err != nil {
 			return nil, err
 		}
-		if code != 0 {
-			if code == 11 || strings.Contains(strings.ToLower(buf.String()), "password") {
+		if code != 0 && (code == 11 || strings.Contains(strings.ToLower(buf.String()), "password")) {
+			// Encrypted headers: a saved password that lists the archive opens it.
+			ok, err := p.unlock(func(pw string) (bool, error) {
+				code, err := listing(pw + "\n")
+				return code == 0, err
+			})
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
 				return nil, errPassword
 			}
+			input, code = p.password+"\n", 0
+		}
+		if code != 0 {
 			return nil, failure{"archive listing failed, damaged or unsupported archive"}
 		}
 		entries, err := members(buf.String(), rar)
@@ -182,11 +222,39 @@ func (p *processing) unpack(files []payload, depth int) ([]payload, error) {
 		if len(entries) > maxEntries-p.count {
 			return nil, failure{"archive file count limit exceeded"}
 		}
-		for _, entry := range entries {
-			if entry.encrypted && p.password == "" {
-				return nil, errPassword
+		var locked *member
+		for i, entry := range entries {
+			if entry.encrypted && (locked == nil || entry.size < locked.size) {
+				locked = &entries[i]
 			}
 			total = capped(total, p.round(entry.size))
+		}
+		if locked != nil && len(p.passwords) > 0 {
+			// Encrypted contents: test the smallest member with each password.
+			test := []string{"t", "-bd", "-y", "--", archive.name, locked.name}
+			if rar {
+				test = []string{"t", "-inul", "-cfg-", "-@-", archive.name, locked.name}
+			}
+			candidates := p.passwords
+			if p.password != "" {
+				candidates = append([]string{p.password}, candidates...)
+			}
+			ok, err := p.unlockFrom(candidates, func(pw string) (bool, error) {
+				_, code, err := p.tool(tool, test, files, pw+"\n", io.Discard, 0)
+				if errors.Is(err, errPassword) {
+					return false, nil
+				}
+				return code == 0, err
+			})
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, errPassword
+			}
+			input = p.password + "\n"
+		} else if locked != nil && p.password == "" {
+			return nil, errPassword
 		}
 		if total > maxExpanded-p.expanded {
 			return nil, failure{"archive expansion limit exceeded"}

@@ -19,6 +19,7 @@ import {
   IconFolder,
   IconGauge,
   IconGlobe,
+  IconInfo,
   IconLock,
   IconPause,
   IconPlay,
@@ -27,6 +28,7 @@ import {
 } from '../icons';
 import { BrandIcon } from './Brand';
 import { ConfirmDialog, ErrorSummary, FormFieldError, Modal } from './Modal';
+import { QueueInspector } from './QueueInspector';
 import { Sparkline } from './Sparkline';
 
 interface Props {
@@ -121,6 +123,10 @@ export const QueueView: React.FC<Props> = ({
   const [inlinePw, setInlinePw] = useState<Record<number, string>>({});
   const [showInlinePw, setShowInlinePw] = useState<Record<number, boolean>>({});
   const [discardTarget, setDiscardTarget] = useState<QueueItem | null>(null);
+  const [inspectId, setInspectId] = useState<number | null>(null);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [batchDiscard, setBatchDiscard] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [discardBusy, setDiscardBusy] = useState(false);
   const addSummaryRef = useRef<HTMLDivElement>(null);
   const [showSpeedPop, setShowSpeedPop] = useState(false);
@@ -160,6 +166,38 @@ export const QueueView: React.FC<Props> = ({
   const boundCatSet = new Set(categories.filter((c) => c.bound).map((c) => c.name));
   const boundCats = categories.filter((c) => c.bound || c.name === 'default').map((c) => c.name);
   const catOptions = boundCats.length > 0 ? boundCats : ['default'];
+
+  // Selection follows the live queue: finished or discarded jobs drop out.
+  const liveIds = new Set((queue?.items || []).map((i) => i.id));
+  const chosen = [...selected].filter((id) => liveIds.has(id));
+  const toggleSelect = (id: number) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  // runBatch applies one request per selected job and reports how many failed.
+  const runBatch = async (label: string, request: (id: number) => Promise<unknown>) => {
+    setBatchBusy(true);
+    let failed = 0;
+    for (const id of chosen) {
+      try {
+        await request(id);
+      } catch {
+        failed++;
+      }
+    }
+    setBatchBusy(false);
+    onNotify(
+      failed > 0
+        ? `${label}: ${chosen.length - failed} done, ${failed} could not change`
+        : `${label}: ${chosen.length} ${chosen.length === 1 ? 'job' : 'jobs'}`,
+      failed > 0,
+    );
+    onRefresh();
+  };
 
   // Window-wide drag-and-drop for .nzb files
   useEffect(() => {
@@ -699,9 +737,15 @@ export const QueueView: React.FC<Props> = ({
       ) : (
         <section className="list-surface" aria-label="Active and queued jobs">
           <div className="list-surface-head">
-            <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-secondary)' }}>
-              Active &amp; Queued Jobs
-            </span>
+            <label className="checkbox-row" style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-secondary)' }}>
+              <input
+                type="checkbox"
+                aria-label="Select all jobs"
+                checked={items.length > 0 && chosen.length === items.length}
+                onChange={(e) => setSelected(e.target.checked ? new Set(items.map((i) => i.id)) : new Set())}
+              />
+              <span>Active &amp; Queued Jobs</span>
+            </label>
             <div className="btn-row">
               <span className="field-help hide-mobile">Drop .nzb anywhere to enqueue</span>
               <button type="button" className="btn btn-xs btn-ghost" onClick={() => openAddModal('url')}>
@@ -709,6 +753,68 @@ export const QueueView: React.FC<Props> = ({
               </button>
             </div>
           </div>
+
+          {chosen.length > 0 && (
+            <div className="batch-bar" role="toolbar" aria-label="Actions for selected jobs">
+              <strong className="tabular">{chosen.length} selected</strong>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={batchBusy}
+                onClick={() => runBatch('Paused', (id) => apiFetch(`/api/v1/queue/${id}/pause`, { method: 'POST' }))}
+              >
+                <IconPause size={13} /> Pause
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={batchBusy}
+                onClick={() => runBatch('Resumed', (id) => apiFetch(`/api/v1/queue/${id}/resume`, { method: 'POST' }))}
+              >
+                <IconPlay size={13} /> Resume
+              </button>
+              <select
+                className="select-chip"
+                aria-label="Set priority for selected jobs"
+                value=""
+                disabled={batchBusy}
+                onChange={(e) => {
+                  const priority = parseInt(e.target.value, 10);
+                  runBatch('Priority changed', (id) =>
+                    apiFetch(`/api/v1/queue/${id}/priority`, { method: 'POST', body: JSON.stringify({ priority }) }),
+                  );
+                }}
+              >
+                <option value="" disabled>Priority…</option>
+                <option value="1">High</option>
+                <option value="0">Normal</option>
+                <option value="-1">Low</option>
+              </select>
+              <select
+                className="select-chip"
+                aria-label="Set category for selected jobs"
+                value=""
+                disabled={batchBusy}
+                onChange={(e) => {
+                  const category = e.target.value;
+                  runBatch(`Moved to ${category}`, (id) =>
+                    apiFetch(`/api/v1/queue/${id}/category`, { method: 'POST', body: JSON.stringify({ category }) }),
+                  );
+                }}
+              >
+                <option value="" disabled>Category…</option>
+                {catOptions.map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+              <button type="button" className="btn btn-xs danger" disabled={batchBusy} onClick={() => setBatchDiscard(true)}>
+                <IconTrash size={13} /> Discard
+              </button>
+              <button type="button" className="btn btn-xs btn-ghost" onClick={() => setSelected(new Set())}>
+                Clear
+              </button>
+            </div>
+          )}
 
           <div role="list">
             {items.map((item, idx) => {
@@ -718,6 +824,13 @@ export const QueueView: React.FC<Props> = ({
               return (
                 <article key={item.id} role="listitem" className="list-row">
                   <div className="queue-row-top">
+                    <input
+                      type="checkbox"
+                      className="row-select"
+                      aria-label={`Select ${item.name}`}
+                      checked={selected.has(item.id)}
+                      onChange={() => toggleSelect(item.id)}
+                    />
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div className="queue-row-title">{item.name}</div>
                       <div className="queue-row-sub mono tabular">
@@ -941,6 +1054,15 @@ export const QueueView: React.FC<Props> = ({
 
                       <button
                         type="button"
+                        className="btn btn-icon"
+                        aria-label={`Inspect ${item.name}`}
+                        title="Inspect files, steps and options"
+                        onClick={() => setInspectId(item.id)}
+                      >
+                        <IconInfo />
+                      </button>
+                      <button
+                        type="button"
                         className="btn btn-icon danger"
                         aria-label={`Discard ${item.name}`}
                         title="Discard"
@@ -1071,6 +1193,28 @@ export const QueueView: React.FC<Props> = ({
         busy={discardBusy}
         onConfirm={confirmDiscard}
         onCancel={() => setDiscardTarget(null)}
+      />
+      <ConfirmDialog
+        open={batchDiscard}
+        title="Discard Selected Jobs"
+        description={`Discard ${chosen.length} selected ${chosen.length === 1 ? 'job' : 'jobs'}? Partial downloads are removed safely and their audit records stay.`}
+        confirmLabel="Discard Jobs"
+        danger
+        busy={batchBusy}
+        onConfirm={async () => {
+          await runBatch('Discarded', (id) => apiFetch(`/api/v1/queue/${id}`, { method: 'DELETE' }));
+          setBatchDiscard(false);
+          setSelected(new Set());
+        }}
+        onCancel={() => setBatchDiscard(false)}
+      />
+      <QueueInspector
+        item={(queue?.items || []).find((i) => i.id === inspectId) || null}
+        queue={queue}
+        lowSpace={Boolean(disk?.low_space_paused)}
+        onClose={() => setInspectId(null)}
+        onNotify={onNotify}
+        onRefresh={onRefresh}
       />
     </div>
   );

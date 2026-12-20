@@ -230,6 +230,12 @@ func (d *daemon) sabAddFile(w http.ResponseWriter, r *http.Request) {
 		sabError(w, err.Error())
 		return
 	}
+	if pp, err := strconv.Atoi(sabParam(r, "pp")); err == nil && pp >= 0 && pp <= 3 {
+		if _, err := setJobPP(d.db, id, pp); err != nil {
+			sabError(w, err.Error())
+			return
+		}
+	}
 	d.notifyJobAdded(id)
 	d.wake()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -261,6 +267,12 @@ func (d *daemon) sabAddURL(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		sabError(w, err.Error())
 		return
+	}
+	if pp, err := strconv.Atoi(sabParam(r, "pp")); err == nil && pp >= 0 && pp <= 3 {
+		if _, err := setJobPP(d.db, id, pp); err != nil {
+			sabError(w, err.Error())
+			return
+		}
 	}
 	d.notifyJobAdded(id)
 	d.wake()
@@ -480,7 +492,7 @@ func (d *daemon) sabQueue(w http.ResponseWriter, r *http.Request) {
 			"eta":        "unknown",
 			"avg_age":    "0d",
 			"missing":    0,
-			"unpackopts": "3",
+			"unpackopts": strconv.Itoa(it.PP),
 			"script":     "None",
 			"labels":     labels,
 		})
@@ -517,15 +529,16 @@ func (d *daemon) sabQueue(w http.ResponseWriter, r *http.Request) {
 		finishAction = "notify"
 	}
 
+	quota, left := d.sabQuota(cfg)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"queue": map[string]any{
 			"status":          statusStr,
 			"paused":          paused,
 			"paused_all":      paused && getGlobalPausePP(d.db),
 			"finishaction":    finishAction,
-			"quota":           "0 ",
-			"left_quota":      "0 ",
-			"have_quota":      false,
+			"quota":           formatSABSize(quota),
+			"left_quota":      formatSABSize(left),
+			"have_quota":      quota > 0,
 			"my_home":         d.completeDirPath(),
 			"speedlimit":      speedLimitPct,
 			"speedlimit_abs":  speedLimitAbs,
@@ -830,8 +843,22 @@ func (d *daemon) sabChangeOpts(w http.ResponseWriter, r *http.Request, mode stri
 		sabError(w, "expects two parameters")
 		return
 	}
-	if mode == "change_opts" && value != "3" {
-		sabError(w, "NZBduck always repairs, unpacks and deletes (pp 3)")
+	if mode == "change_opts" {
+		pp, err := strconv.Atoi(value)
+		if err != nil || pp < 0 || pp > 3 {
+			sabError(w, "pp must be 0, 1, 2 or 3")
+			return
+		}
+		found := false
+		for _, id := range ids {
+			ok, err := setJobPP(d.db, id, pp)
+			if err != nil {
+				sabError(w, err.Error())
+				return
+			}
+			found = found || ok
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": found})
 		return
 	}
 	if mode == "change_script" && !strings.EqualFold(value, "none") && !strings.EqualFold(value, "default") {
@@ -913,6 +940,13 @@ func (d *daemon) sabGetCats(w http.ResponseWriter, r *http.Request) {
 func (d *daemon) sabGetConfig(w http.ResponseWriter, r *http.Request) {
 	_, cfg := d.snapshot()
 	completeDir := d.completeDirPath()
+	retentionOption, retentionNumber := "all", 0
+	switch {
+	case cfg.HistoryRetentionDays > 0:
+		retentionOption, retentionNumber = "days-archive", cfg.HistoryRetentionDays
+	case cfg.HistoryRetentionCount > 0:
+		retentionOption, retentionNumber = "number-archive", cfg.HistoryRetentionCount
+	}
 
 	// Always expose "*" first (mapping to default), then every bound or
 	// configured category. No category directory may ever end with "*".
@@ -952,7 +986,7 @@ func (d *daemon) sabGetConfig(w http.ResponseWriter, r *http.Request) {
 		cats = append(cats, map[string]any{
 			"name":     name,
 			"order":    i + 1,
-			"pp":       "3",
+			"pp":       strconv.Itoa(*pol.PPMode),
 			"script":   "None",
 			"dir":      dir,
 			"newzbin":  "",
@@ -969,20 +1003,20 @@ func (d *daemon) sabGetConfig(w http.ResponseWriter, r *http.Request) {
 	for i, s := range cfg.Servers {
 		host, port, _ := net.SplitHostPort(s.Address)
 		portNum, _ := strconv.Atoi(port)
-		password, priority := "", 0
+		password, quota := "", ""
 		if s.Password != "" {
 			password = "**********"
 		}
-		if s.Backup {
-			priority = 1
+		if s.QuotaBytes > 0 {
+			quota = strconv.FormatInt(s.QuotaBytes, 10)
 		}
 		servers = append(servers, map[string]any{
 			"name": s.label(i), "displayname": s.label(i), "host": host, "port": portNum,
 			"username": s.Username, "password": password, "connections": s.Connections,
 			"ssl": sabBool(!s.Plaintext), "ssl_verify": 3 * sabBool(!s.Plaintext), "ssl_ciphers": "",
-			"enable": sabBool(s.isEnabled()), "required": 0, "optional": 0, "priority": priority,
+			"enable": sabBool(s.isEnabled()), "required": 0, "optional": 0, "priority": s.priority(),
 			"retention": s.Retention, "timeout": 25, "pipelining_requests": 1,
-			"expire_date": "", "quota": "", "usage_at_start": 0, "notes": "",
+			"expire_date": s.ExpireDate, "quota": quota, "usage_at_start": 0, "notes": "",
 		})
 	}
 
@@ -998,8 +1032,10 @@ func (d *daemon) sabGetConfig(w http.ResponseWriter, r *http.Request) {
 			"enable_date_sorting":      false,
 			"pre_check":                cfg.Precheck,
 			"history_retention":        "0",
-			"history_retention_option": "all",
-			"history_retention_number": 0,
+			"history_retention_option": retentionOption,
+			"history_retention_number": retentionNumber,
+			"no_dupes":                 map[string]int{"off": 0, "ignore": 1, "pause": 2, "fail": 3}[cfg.duplicateMode()],
+			"unwanted_extensions":      append([]string{}, cfg.UnwantedExtensions...),
 			"bandwidth_max":            bwMax,
 			"bandwidth_perc":           cfg.rateLimitPercent(),
 		},
@@ -1054,13 +1090,19 @@ func (d *daemon) sabFullStatus(w http.ResponseWriter, r *http.Request) {
 			"time": wn.Time,
 		})
 	}
+	live := map[string]int{}
+	for _, p := range d.tracker.serverStats() {
+		live[p.Name] = p.ActiveConnections
+	}
 	servers := make([]map[string]any, 0, len(cfg.Servers))
 	for i, s := range cfg.Servers {
 		servers = append(servers, map[string]any{
-			"servername":      s.label(i),
-			"serveractive":    s.isEnabled(),
-			"serveroptional":  s.Backup,
-			"servertotalconn": max(1, s.Connections),
+			"servername":       s.label(i),
+			"serveractive":     s.isEnabled(),
+			"serveroptional":   s.priority() > 0,
+			"serverpriority":   s.priority(),
+			"servertotalconn":  max(1, s.Connections),
+			"serveractiveconn": live[s.label(i)],
 		})
 	}
 
@@ -1147,53 +1189,20 @@ func (d *daemon) sabGetFiles(w http.ResponseWriter, r *http.Request) {
 		sabError(w, err.Error())
 		return
 	}
-	var data []byte
-	var attempt int64
-	if err := d.db.QueryRow("SELECT attempt, nzb FROM jobs WHERE id=?", id).Scan(&attempt, &data); err != nil {
-		sabError(w, "job not found")
-		return
-	}
-	n, err := parseNZB(data)
+	list, err := jobFiles(d.db, id)
 	if err != nil {
-		sabError(w, "NZB unavailable")
+		sabError(w, err.Error())
 		return
 	}
-	completeMap := map[int]bool{}
-	rows, err := d.db.Query("SELECT idx, complete FROM files WHERE attempt=? AND idx<? AND disposed_at IS NULL", attempt, derivedBase)
-	if err == nil {
-		for rows.Next() {
-			var idx int
-			var comp bool
-			if rows.Scan(&idx, &comp) == nil {
-				completeMap[idx] = comp
-			}
-		}
-		rows.Close()
-	}
-	files := make([]map[string]any, 0, len(n.Files))
-	for i, f := range n.Files {
-		var total int64
-		for _, s := range f.Segments {
-			total += s.Bytes
-		}
-		left := total
-		status := "queued"
-		if completeMap[i] {
-			left = 0
-			status = "finished"
-		}
-		fname := subjectName(f.Subject)
-		if fname == "" {
-			fname = fmt.Sprintf("file-%03d", i+1)
-		}
-		fname = cleanJobName(fname)
+	files := make([]map[string]any, 0, len(list))
+	for _, f := range list {
 		files = append(files, map[string]any{
-			"nzf_id":   fmt.Sprintf("SABnzbd_nzf_%d_%d", id, i),
-			"filename": fname,
-			"bytes":    total,
-			"mb":       fmt.Sprintf("%.2f", float64(total)/(1024*1024)),
-			"mbleft":   fmt.Sprintf("%.2f", float64(left)/(1024*1024)),
-			"status":   status,
+			"nzf_id":   fmt.Sprintf("SABnzbd_nzf_%d_%d", id, f.Index),
+			"filename": f.Name,
+			"bytes":    f.Bytes,
+			"mb":       fmt.Sprintf("%.2f", float64(f.Bytes)/(1024*1024)),
+			"mbleft":   fmt.Sprintf("%.2f", float64(f.Bytes-f.Done)/(1024*1024)),
+			"status":   map[bool]string{true: "finished", false: "queued"}[f.Status == "finished"],
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"files": files})
@@ -1251,6 +1260,22 @@ func formatSABTimeLeft(secs int64) string {
 	m := (secs % 3600) / 60
 	s := secs % 60
 	return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+}
+
+// sabQuota totals the enabled servers' quotas and what remains of them this
+// cycle, as SABnzbd's single quota figures.
+func (d *daemon) sabQuota(cfg config) (quota, left int64) {
+	used, err := quotaUsed(d.db, cfg, time.Now())
+	if err != nil {
+		return 0, 0
+	}
+	for i, s := range cfg.Servers {
+		if s.isEnabled() && s.QuotaBytes > 0 {
+			quota += s.QuotaBytes
+			left += max(0, s.QuotaBytes-used[s.label(i)])
+		}
+	}
+	return quota, left
 }
 
 func formatSABSize(bytes int64) string {

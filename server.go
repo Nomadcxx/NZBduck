@@ -531,6 +531,7 @@ func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, err
 			Message: fmt.Sprintf("%d unrecorded path(s) exist inside NZBduck roots and are left untouched.", unknownCount), Time: now,
 		})
 	}
+	warnings = append(warnings, serverWarnings(d.db, cfg, time.Unix(now, 0))...)
 	return rep, warnings, lowSpace, stalled, nil
 }
 
@@ -632,6 +633,8 @@ type queueJobView struct {
 	Cleanup             string `json:"cleanup,omitempty"`
 	Warning             string `json:"warning,omitempty"`
 	Attempt             int64  `json:"attempt"`
+	// PP is the effective post-processing mode, 0-3, from the job or its category.
+	PP int `json:"pp"`
 }
 
 type historyJobView struct {
@@ -691,8 +694,9 @@ func sabStatusFor(state string) string {
 
 func (d *daemon) listQueue(catFilter string) ([]queueJobView, error) {
 	snap := d.tracker.snapshot()
+	_, cfg := d.snapshot()
 	rows, err := d.db.Query(`SELECT j.id,j.attempt,j.category,j.name,j.state,j.added_at,j.files,j.articles,j.bytes,
-		j.reason,j.hold_until,j.password_until,j.priority,j.position,j.request,
+		j.reason,j.hold_until,j.password_until,j.priority,j.position,j.request,j.pp,
 		coalesce(a.reserved,0),coalesce(a.destination_reserved,0),coalesce(pub.problem,''),
 		(SELECT count(*) FROM attempts p WHERE p.job=j.id AND ` + cleanupPending + `)+coalesce(pub.cleanup!='' AND pub.claimed IS NULL,0),
 		(SELECT coalesce(max(cleanup_error),'') FROM attempts p WHERE p.job=j.id AND ` + cleanupPending + `)
@@ -707,9 +711,9 @@ func (d *daemon) listQueue(catFilter string) ([]queueJobView, error) {
 		var it queueJobView
 		var rawName, problem string
 		var pending int
-		var holdUntil, pwUntil sql.NullInt64
+		var holdUntil, pwUntil, pp sql.NullInt64
 		if err = rows.Scan(&it.ID, &it.Attempt, &it.Category, &rawName, &it.State, &it.AddedAt, &it.Files, &it.Articles, &it.Bytes,
-			&it.Reason, &holdUntil, &pwUntil, &it.Priority, &it.Position, &it.Request, &it.Reserved, &it.DestinationReserved,
+			&it.Reason, &holdUntil, &pwUntil, &it.Priority, &it.Position, &it.Request, &pp, &it.Reserved, &it.DestinationReserved,
 			&it.Warning, &pending, &problem); err != nil {
 			rows.Close()
 			return nil, err
@@ -721,6 +725,10 @@ func (d *daemon) listQueue(catFilter string) ([]queueJobView, error) {
 		it.Name = cleanJobName(rawName)
 		it.SABStatus = sabStatusFor(it.State)
 		it.Cleanup = cleanupStatus(pending, problem)
+		it.PP = *cfg.rules(it.Category).PPMode
+		if pp.Valid {
+			it.PP = int(pp.Int64)
+		}
 		if holdUntil.Valid {
 			it.HoldUntil = &holdUntil.Int64
 		}

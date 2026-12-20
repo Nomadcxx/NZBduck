@@ -29,6 +29,9 @@ type policy struct {
 	ExpireDays    int64 `toml:"expire_days" json:"expire_days"`
 	PasswordHours int64 `toml:"password_hold_hours" json:"password_hold_hours"`
 	Priority      int   `toml:"priority,omitempty" json:"priority"`
+	// PPMode is SABnzbd's post-processing level: 0 download only, 1 also
+	// repair, 2 also unpack keeping archives, 3 (default) unpack and delete.
+	PPMode *int `toml:"pp_mode,omitempty" json:"pp_mode"`
 	// Library is a populated folder, such as an Audiobookshelf library, that
 	// receives each verified job folder by rename. NZBduck never cleans it.
 	Library string `toml:"library,omitempty" json:"library"`
@@ -67,6 +70,9 @@ func (cfg config) rules(cat string) policy {
 	}
 	if p.KeepExtras == nil {
 		p.KeepExtras = new(!media)
+	}
+	if p.PPMode == nil {
+		p.PPMode = new(3)
 	}
 	return p
 }

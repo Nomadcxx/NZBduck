@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { apiFetch, CategoryPolicy, CategoryView, formatBytes } from '../api';
+import { apiFetch, CategoryPolicy, CategoryView, formatBytes, PP_LABELS } from '../api';
 import {
   IconAlert,
   IconArrowRight,
@@ -46,6 +46,7 @@ const defaultPolicy = (): CategoryPolicy => ({
   password_hold_hours: 0,
   priority: 0,
   library: '',
+  pp_mode: 3,
 });
 
 const CATEGORY_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -479,6 +480,30 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                   <option value="0">Normal (0)</option>
                   <option value="1">High (1)</option>
                 </select>
+              </div>
+
+              <div className="field">
+                <label htmlFor="cat-pp">Post-processing</label>
+                <select
+                  id="cat-pp"
+                  value={String(editCat.policy.pp_mode ?? 3)}
+                  aria-describedby="cat-pp-help"
+                  onChange={(e) =>
+                    setEditCat({
+                      ...editCat,
+                      policy: { ...editCat.policy, pp_mode: parseInt(e.target.value, 10) },
+                    })
+                  }
+                >
+                  {[3, 2, 1, 0].map((pp) => (
+                    <option key={pp} value={pp}>
+                      {PP_LABELS[pp]}
+                    </option>
+                  ))}
+                </select>
+                <span id="cat-pp-help" className="field-help">
+                  Below full unpacking, the archives themselves are published. A job can override this.
+                </span>
               </div>
             </div>
 

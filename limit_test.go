@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -131,4 +132,82 @@ func TestRepeatFailureCap(t *testing.T) {
 	if out := e.call("fetch"); out != "2\n" {
 		t.Fatalf("cooldown dispatched %q", out)
 	}
+}
+
+func TestDuplicateDetection(t *testing.T) {
+	e := newEnv(t)
+	e.call("discard", "1")
+	e.bind("tv")
+	add := func(name string, files ...string) (string, error) {
+		t.Helper()
+		e.nzb = filepath.Join(e.base, name)
+		e.must(os.WriteFile(e.nzb, []byte("<nzb>"+strings.Join(files, "")+"</nzb>"), 0600))
+		var out bytes.Buffer
+		err := run(e.state, []string{"add", e.nzb, "tv"}, &out)
+		return strings.TrimSpace(out.String()), err
+	}
+	ep := e.nntp.post("Show.S01E01.mkv", []byte("episode"), 7)
+	other := e.nntp.post("Other.mkv", []byte("other"), 5)
+
+	// Off by default: the same release queues twice.
+	first, err := add("Show.S01E01.1080p.nzb", ep)
+	e.must(err)
+	second, err := add("Show.S01E01.1080p.nzb", ep)
+	if err != nil {
+		t.Fatalf("duplicate refused with detection off: %v", err)
+	}
+
+	e.configure("duplicate_mode = 'pause'")
+	e.call("discard", second)
+	// The same episode in another quality, and the same articles under a new name.
+	for _, name := range []string{"Show.S01E01.720p.nzb", "renamed-upload.nzb"} {
+		id, err := add(name, ep)
+		e.must(err)
+		j := e.job(mustID(t, id))
+		if j.State != "held" || !strings.Contains(j.Reason, "duplicate of job "+first) {
+			t.Fatalf("%s: %+v", name, j)
+		}
+	}
+	if id, err := add("Unrelated.S02E05.nzb", other); err != nil || e.job(mustID(t, id)).State != "waiting" {
+		t.Fatalf("unrelated release held: %v %+v", err, e.job(mustID(t, id)))
+	}
+
+	e.configure("duplicate_mode = 'ignore'")
+	before := len(e.list("queue"))
+	if _, err := add("Show.S01E01.WEB.nzb", ep); err == nil || !strings.Contains(err.Error(), "duplicate of job "+first) {
+		t.Fatalf("ignore mode: %v", err)
+	}
+	if after := len(e.list("queue")); after != before {
+		t.Fatalf("ignore mode queued a job: %d -> %d", before, after)
+	}
+
+	e.configure("duplicate_mode = 'fail'")
+	id, err := add("Show.S01E01.HDTV.nzb", ep)
+	e.must(err)
+	var state, reason, outcome string
+	e.must(e.db().QueryRow("SELECT j.state, j.reason, a.outcome FROM jobs j JOIN attempts a ON a.id=j.attempt WHERE j.id=?", id).Scan(&state, &reason, &outcome))
+	if state != "failed" || !strings.Contains(reason, "duplicate of job "+first) || outcome != "duplicate" {
+		t.Fatalf("fail mode: %s %q %s", state, reason, outcome)
+	}
+	// A duplicate verdict is not a download failure, so it never feeds the repeat-failure cap.
+	if until, _, err := capHoldWith(e.db(), "Show.S01E01.nzb", 1, 3600); err != nil || until != 0 {
+		t.Fatalf("duplicate counted toward the failure cap: %d %v", until, err)
+	}
+
+	// Once the original is discarded, the release may come back.
+	for _, q := range e.list("queue") {
+		e.call("discard", fmt.Sprint(q.ID))
+	}
+	if id, err := add("Show.S01E01.1080p.nzb", ep); err != nil || e.job(mustID(t, id)).State != "waiting" {
+		t.Fatalf("re-add after discard: %v", err)
+	}
+}
+
+func mustID(t *testing.T, s string) int64 {
+	t.Helper()
+	id, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil {
+		t.Fatalf("job id %q: %v", s, err)
+	}
+	return id
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -30,6 +31,9 @@ func (d *daemon) registerNativeAPI(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/queue/reorder", d.requireWrite(d.handleAPIQueueReorder))
 	mux.HandleFunc("POST /api/v1/queue/speedlimit", d.requireWrite(d.handleAPIQueueSpeedLimit))
 	mux.HandleFunc("PUT /api/v1/queue/end-action", d.requireWrite(d.handleAPIQueueEndAction))
+	mux.HandleFunc("GET /api/v1/queue/{id}/files", d.requireRead(d.handleAPIJobFiles))
+	mux.HandleFunc("POST /api/v1/queue/{id}/rename", d.requireWrite(d.handleAPIJobRename))
+	mux.HandleFunc("POST /api/v1/queue/{id}/pp", d.requireWrite(d.handleAPIJobPP))
 	mux.HandleFunc("POST /api/v1/queue/{id}/pause", d.requireWrite(d.handleAPIJobPause))
 	mux.HandleFunc("POST /api/v1/queue/{id}/resume", d.requireWrite(d.handleAPIJobResume))
 	mux.HandleFunc("POST /api/v1/queue/{id}/priority", d.requireWrite(d.handleAPIJobPriority))
@@ -409,6 +413,72 @@ func (d *daemon) handleAPIQueue(w http.ResponseWriter, r *http.Request) {
 		"post_job":                   snap.PostJob,
 		"items":                      items,
 	})
+}
+
+// handleAPIJobFiles returns a queued job's files with their progress and the
+// current attempt's stage log, which says what each step did and why.
+func (d *daemon) handleAPIJobFiles(w http.ResponseWriter, r *http.Request) {
+	id, err := jobID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	files, err := jobFiles(d.db, id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	var raw string
+	_ = d.db.QueryRow("SELECT coalesce(a.stage_log,'[]') FROM jobs j JOIN attempts a ON a.id=j.attempt WHERE j.id=?", id).Scan(&raw)
+	stages := []stageEntry{}
+	_ = json.Unmarshal([]byte(raw), &stages)
+	writeJSON(w, http.StatusOK, map[string]any{"files": files, "stage_log": stages})
+}
+
+func (d *daemon) handleAPIJobRename(w http.ResponseWriter, r *http.Request) {
+	id, err := jobID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		Name     string `json:"name"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &req, 4096); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := renameJob(d.db, id, req.Name, req.Password); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": true})
+}
+
+func (d *daemon) handleAPIJobPP(w http.ResponseWriter, r *http.Request) {
+	id, err := jobID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		PP int `json:"pp"`
+	}
+	if err := decodeJSON(r, &req, 1024); err != nil || req.PP < 0 || req.PP > 3 {
+		writeErr(w, http.StatusBadRequest, "pp must be 0, 1, 2 or 3")
+		return
+	}
+	ok, err := setJobPP(d.db, id, req.PP)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !ok {
+		writeErr(w, http.StatusConflict, "post-processing already started or job not queued")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pp": req.PP})
 }
 
 func (d *daemon) handleAPIQueueAdd(w http.ResponseWriter, r *http.Request) {
@@ -915,23 +985,55 @@ type apiServerView struct {
 	Plaintext   bool   `json:"plaintext"`
 	Retention   int    `json:"retention"`
 	Enabled     bool   `json:"enabled"`
+	Priority    int    `json:"priority"`
+	// Quota fields: QuotaUsed counts this cycle, which began on QuotaCycleStart.
+	QuotaBytes      int64  `json:"quota_bytes"`
+	QuotaResetDay   int    `json:"quota_reset_day"`
+	QuotaUsed       int64  `json:"quota_used"`
+	QuotaCycleStart string `json:"quota_cycle_start,omitempty"`
+	ExpireDate      string `json:"expire_date"`
+	// Unavailable says why downloads skip the server, if they do.
+	Unavailable string `json:"unavailable,omitempty"`
+	// ActiveConnections and MaxConnections are live while a download runs.
+	ActiveConnections int `json:"active_connections"`
 }
 
 func (d *daemon) handleAPIServersGet(w http.ResponseWriter, r *http.Request) {
 	_, cfg := d.snapshot()
+	now := time.Now()
+	used, err := quotaUsed(d.db, cfg, now)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	live := map[string]int{}
+	for _, p := range d.tracker.serverStats() {
+		live[p.Name] = p.ActiveConnections
+	}
 	out := make([]apiServerView, 0, len(cfg.Servers))
 	for i, s := range cfg.Servers {
-		out = append(out, apiServerView{
-			Name:        s.label(i),
-			Address:     s.Address,
-			Username:    s.Username,
-			HasPassword: s.Password != "",
-			Connections: max(1, s.Connections),
-			Backup:      s.Backup,
-			Plaintext:   s.Plaintext,
-			Retention:   s.Retention,
-			Enabled:     s.isEnabled(),
-		})
+		v := apiServerView{
+			Name:              s.label(i),
+			Address:           s.Address,
+			Username:          s.Username,
+			HasPassword:       s.Password != "",
+			Connections:       max(1, s.Connections),
+			Backup:            s.Backup,
+			Plaintext:         s.Plaintext,
+			Retention:         s.Retention,
+			Enabled:           s.isEnabled(),
+			Priority:          s.priority(),
+			QuotaBytes:        s.QuotaBytes,
+			QuotaResetDay:     s.QuotaResetDay,
+			QuotaUsed:         used[s.label(i)],
+			ExpireDate:        s.ExpireDate,
+			Unavailable:       s.unavailable(used[s.label(i)], now),
+			ActiveConnections: live[s.label(i)],
+		}
+		if s.QuotaBytes > 0 {
+			v.QuotaCycleStart = quotaCycleStart(s.QuotaResetDay, now)
+		}
+		out = append(out, v)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"servers": out})
 }
@@ -949,6 +1051,10 @@ func (d *daemon) handleAPIServersPut(w http.ResponseWriter, r *http.Request) {
 			Plaintext    bool   `json:"plaintext"`
 			Retention    int    `json:"retention"`
 			Enabled      *bool  `json:"enabled"`
+			Priority     *int   `json:"priority"`
+			QuotaBytes   int64  `json:"quota_bytes"`
+			QuotaReset   int    `json:"quota_reset_day"`
+			ExpireDate   string `json:"expire_date"`
 		} `json:"servers"`
 	}
 	if err := decodeJSON(r, &req, 256<<10); err != nil {
@@ -971,15 +1077,19 @@ func (d *daemon) handleAPIServersPut(w http.ResponseWriter, r *http.Request) {
 				en = *s.Enabled
 			}
 			sc := serverConfig{
-				Name:        strings.TrimSpace(s.Name),
-				Address:     strings.TrimSpace(s.Address),
-				Username:    s.Username,
-				Password:    pw,
-				Connections: s.Connections,
-				Backup:      s.Backup,
-				Plaintext:   s.Plaintext,
-				Retention:   s.Retention,
-				Enabled:     &en,
+				Name:          strings.TrimSpace(s.Name),
+				Address:       strings.TrimSpace(s.Address),
+				Username:      s.Username,
+				Password:      pw,
+				Connections:   s.Connections,
+				Backup:        s.Backup,
+				Plaintext:     s.Plaintext,
+				Retention:     s.Retention,
+				Enabled:       &en,
+				Priority:      s.Priority,
+				QuotaBytes:    s.QuotaBytes,
+				QuotaResetDay: s.QuotaReset,
+				ExpireDate:    strings.TrimSpace(s.ExpireDate),
 			}
 			if err := validateServer(i, sc); err != nil {
 				return err
@@ -1219,6 +1329,15 @@ func (d *daemon) handleAPISettingsGet(w http.ResponseWriter, r *http.Request) {
 		"watch_category":             cfg.WatchCategory,
 		"allow_private_urls":         cfg.AllowPrivateURLs,
 		"auth_username":              cfg.Auth.Username,
+		"duplicate_mode":             cfg.duplicateMode(),
+		"duplicate_window_days":      int(cfg.duplicateWindow() / 86400),
+		"unwanted_extensions":        append([]string{}, cfg.UnwantedExtensions...),
+		"unwanted_mode":              cmp.Or(cfg.UnwantedMode, "reject"),
+		"ignore_samples":             cmp.Or(cfg.IgnoreSamples, "off"),
+		// Saved passwords are write-only, like server passwords.
+		"saved_password_count":    len(cfg.Passwords),
+		"history_retention_days":  cfg.HistoryRetentionDays,
+		"history_retention_count": cfg.HistoryRetentionCount,
 	})
 }
 
@@ -1237,6 +1356,15 @@ func (d *daemon) handleAPISettingsPut(w http.ResponseWriter, r *http.Request) {
 		AllowPrivateURLs   *[]string `json:"allow_private_urls"`
 		NewPassword        string    `json:"new_password"`
 		CurrentPassword    string    `json:"current_password"`
+		DuplicateMode      *string   `json:"duplicate_mode"`
+		DuplicateWindow    *int      `json:"duplicate_window_days"`
+		UnwantedExtensions *[]string `json:"unwanted_extensions"`
+		UnwantedMode       *string   `json:"unwanted_mode"`
+		IgnoreSamples      *string   `json:"ignore_samples"`
+		// Passwords replaces the saved archive passwords when present.
+		Passwords    *[]string `json:"passwords"`
+		HistoryDays  *int      `json:"history_retention_days"`
+		HistoryCount *int      `json:"history_retention_count"`
 	}
 	if err := decodeJSON(r, &req, 64<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -1281,6 +1409,31 @@ func (d *daemon) handleAPISettingsPut(w http.ResponseWriter, r *http.Request) {
 		if req.NZBRetentionDays != nil {
 			v := *req.NZBRetentionDays
 			c.NZBRetentionDays = &v
+		}
+		if req.DuplicateMode != nil {
+			c.DuplicateMode = *req.DuplicateMode
+		}
+		if req.DuplicateWindow != nil {
+			v := *req.DuplicateWindow
+			c.DuplicateWindowDays = &v
+		}
+		if req.UnwantedExtensions != nil {
+			c.UnwantedExtensions = normalizeStringList(*req.UnwantedExtensions, true)
+		}
+		if req.UnwantedMode != nil {
+			c.UnwantedMode = *req.UnwantedMode
+		}
+		if req.IgnoreSamples != nil {
+			c.IgnoreSamples = *req.IgnoreSamples
+		}
+		if req.Passwords != nil {
+			c.Passwords = slices.DeleteFunc(slices.Clone(*req.Passwords), func(pw string) bool { return pw == "" })
+		}
+		if req.HistoryDays != nil {
+			c.HistoryRetentionDays = *req.HistoryDays
+		}
+		if req.HistoryCount != nil {
+			c.HistoryRetentionCount = *req.HistoryCount
 		}
 		if req.WatchDir != nil {
 			wd := strings.TrimSpace(*req.WatchDir)

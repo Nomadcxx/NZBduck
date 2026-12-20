@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -51,8 +52,18 @@ func (cfg config) activeFiles() int {
 	return min(maxActiveFiles, cfg.mainConnections())
 }
 
-func (cfg config) connect(ctx context.Context, timing *downloadTiming) (*nntppool.Client, error) {
-	var providers []nntppool.Provider
+// connect opens a client for the usable servers. used holds each quota
+// server's bytes this cycle. The lowest priority present forms the main tier
+// and the rest become backups in priority order. A server past its retention
+// never receives older articles.
+func (cfg config) connect(ctx context.Context, timing *downloadTiming, used map[string]int64) (*nntppool.Client, error) {
+	type tiered struct {
+		provider nntppool.Provider
+		priority int
+	}
+	var servers []tiered
+	var sitting []string
+	now := time.Now()
 	for i, s := range cfg.Servers {
 		if !s.isEnabled() {
 			continue
@@ -60,12 +71,24 @@ func (cfg config) connect(ctx context.Context, timing *downloadTiming) (*nntppoo
 		if err := validateServer(i, s); err != nil {
 			return nil, err
 		}
+		if why := s.unavailable(used[s.label(i)], now); why != "" {
+			sitting = append(sitting, s.label(i)+": "+why)
+			continue
+		}
 		host, _, _ := net.SplitHostPort(s.Address)
 		server := nntppool.Provider{
-			Name: s.label(i), Host: s.Address, Backup: s.Backup,
+			Name: s.label(i), Host: s.Address,
 			Connections: max(1, s.Connections), SkipPing: true, // ponytail: StatInflight>Inflight lets busy nntppool v5.0.2 conns steal a second BODY off hotReqCh and block on bodySem
 			AttemptTimeout: attemptTimeout,
 			Auth:           nntppool.Auth{Username: s.Username, Password: s.Password},
+		}
+		if s.Retention > 0 {
+			server.MaxArticleAge = time.Duration(s.Retention) * 24 * time.Hour
+			server.StrictMaxAge = true
+		}
+		if s.QuotaBytes > 0 {
+			// The client stops using the server once this job spends the rest.
+			server.QuotaBytes, server.QuotaUsed = s.QuotaBytes, used[s.label(i)]
 		}
 		if !s.Plaintext {
 			server.TLSConfig = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
@@ -73,10 +96,19 @@ func (cfg config) connect(ctx context.Context, timing *downloadTiming) (*nntppoo
 				server.TLSConfig.VerifyConnection = timing.verified
 			}
 		}
-		providers = append(providers, server)
+		servers = append(servers, tiered{server, s.priority()})
 	}
-	if len(providers) == 0 {
+	if len(servers) == 0 {
+		if len(sitting) > 0 {
+			return nil, fmt.Errorf("no server available (%s)", strings.Join(sitting, "; "))
+		}
 		return nil, errors.New("configure at least one [[server]] in config.toml")
+	}
+	slices.SortStableFunc(servers, func(a, b tiered) int { return a.priority - b.priority })
+	providers := make([]nntppool.Provider, len(servers))
+	for i, t := range servers {
+		t.provider.Backup = t.priority > servers[0].priority
+		providers[i] = t.provider
 	}
 	return nntppool.NewClient(ctx, providers)
 }
@@ -557,12 +589,19 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 	if os.Getenv("NZBDUCK_FILE_TIMINGS") == "1" {
 		j.timing.files = make([]fileTiming, len(n.Files))
 	}
-	client, err := cfg.connect(ctx, j.timing)
+	used, err := quotaUsed(j.db, cfg, time.Now())
+	if err != nil {
+		return err
+	}
+	client, err := cfg.connect(ctx, j.timing, used)
 	if err != nil {
 		return err
 	}
 	defer j.timing.log(j)
 	defer client.Close()
+	// Live per-server statistics; cleared before the client closes.
+	j.tracker.setClient(client)
+	defer j.tracker.setClient(nil)
 	if j.stats != nil {
 		defer func() { *j.stats = client.Stats() }()
 	}

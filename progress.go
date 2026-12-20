@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/javi11/nntppool/v5"
 )
 
 type logEntry struct {
@@ -140,6 +142,7 @@ type runtimeTracker struct {
 	cleanupRequested  bool
 	onNotify          func(notifyEvent)
 	rateLimit         atomic.Int64
+	client            atomic.Pointer[nntppool.Client]
 }
 
 func newRuntimeTracker() *runtimeTracker {
@@ -161,6 +164,24 @@ func (r *runtimeTracker) rateLimitBytes() int64 {
 		return 0
 	}
 	return r.rateLimit.Load()
+}
+
+// setClient publishes the running download's client, or nil when it ends.
+func (r *runtimeTracker) setClient(c *nntppool.Client) {
+	if r != nil {
+		r.client.Store(c)
+	}
+}
+
+// serverStats returns live per-server statistics while a download runs.
+func (r *runtimeTracker) serverStats() []nntppool.ProviderStats {
+	if r == nil {
+		return nil
+	}
+	if c := r.client.Load(); c != nil {
+		return c.Stats().Providers
+	}
+	return nil
 }
 
 func (r *runtimeTracker) setNotifier(fn func(notifyEvent)) {

@@ -44,6 +44,9 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
   const [floorGiB, setFloorGiB] = useState('1');
   const [rateMBs, setRateMBs] = useState('0');
   const [allowPriv, setAllowPriv] = useState('');
+  const [unwanted, setUnwanted] = useState('');
+  // Saved archive passwords are write-only; null leaves the stored list alone.
+  const [newPasswords, setNewPasswords] = useState<string | null>(null);
   const [initRootPath, setInitRootPath] = useState('');
   const [initRootErr, setInitRootErr] = useState('');
   const [curPw, setCurPw] = useState('');
@@ -63,6 +66,8 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
       setFloorGiB((s.floor_bytes / (1024 * 1024 * 1024)).toFixed(2));
       setRateMBs((s.rate_limit_bytes / (1024 * 1024)).toFixed(2));
       setAllowPriv((s.allow_private_urls || []).join('\n'));
+      setUnwanted((s.unwanted_extensions || []).join(', '));
+      setNewPasswords(null);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to load settings', true);
     }
@@ -107,6 +112,18 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
     if (data.nzb_retention_days < 0 || data.nzb_retention_days > 3650) {
       add('set-nzbret', 'NZB blob retention must be between 0 and 3650 days.');
     }
+    if (data.duplicate_window_days < 0 || data.duplicate_window_days > 3650) {
+      add('set-dupwin', 'Duplicate window must be between 0 and 3650 days.');
+    }
+    if (unwantedList().some((ext) => !/^[A-Za-z0-9]{1,16}$/.test(ext))) {
+      add('set-unwanted', 'List extensions as letters or digits, separated by commas (for example: exe, lnk, scr).');
+    }
+    if (data.history_retention_days < 0 || data.history_retention_days > 36500) {
+      add('set-histdays', 'History retention must be between 0 and 36500 days.');
+    }
+    if (data.history_retention_count < 0 || data.history_retention_count > 100000) {
+      add('set-histcount', 'History count must be between 0 and 100000.');
+    }
     if (newPw) {
       if (!curPw) {
         add('set-curpw', 'Enter your current password to set a new password.');
@@ -117,6 +134,12 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
     }
     return { errs, list };
   };
+
+  const unwantedList = () =>
+    unwanted
+      .split(/[\s,]+/)
+      .map((v) => v.trim().replace(/^\./, ''))
+      .filter(Boolean);
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -151,6 +174,21 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
               .filter(Boolean),
             current_password: curPw,
             new_password: newPw,
+            duplicate_mode: data.duplicate_mode,
+            duplicate_window_days: data.duplicate_window_days,
+            unwanted_extensions: unwantedList(),
+            unwanted_mode: data.unwanted_mode,
+            ignore_samples: data.ignore_samples,
+            history_retention_days: data.history_retention_days,
+            history_retention_count: data.history_retention_count,
+            ...(newPasswords !== null
+              ? {
+                  passwords: newPasswords
+                    .split('\n')
+                    .map((v) => v.trim())
+                    .filter(Boolean),
+                }
+              : {}),
           }),
         },
       );
@@ -459,6 +497,134 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
                   onChange={(e) => setData({ ...data, nzb_retention_days: parseInt(e.target.value, 10) || 0 })}
                 />
                 {fieldErrors['set-nzbret'] && <p id="set-nzbret-err" className="field-error">{fieldErrors['set-nzbret']}</p>}
+              </div>
+            </div>
+          </section>
+
+          <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="card-header" style={{ marginBottom: 0 }}>
+              <div>
+                <h2 className="card-title"><IconShield size={16} /> Switches &amp; Rules</h2>
+                <p className="card-subtitle">Duplicate downloads, unwanted files, samples, archive passwords and history clean-up.</p>
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="set-dup">When an NZB repeats a queued or recent release</label>
+                <select
+                  id="set-dup"
+                  value={data.duplicate_mode}
+                  aria-describedby="set-dup-help"
+                  onChange={(e) => setData({ ...data, duplicate_mode: e.target.value as SettingsData['duplicate_mode'] })}
+                >
+                  <option value="off">Download it anyway (off)</option>
+                  <option value="pause">Add it paused</option>
+                  <option value="fail">Add it straight to history as failed</option>
+                  <option value="ignore">Refuse it</option>
+                </select>
+                <span id="set-dup-help" className="field-help">
+                  Matches the same articles, or the same episode or movie in any quality. Leave off if Sonarr or Radarr upgrade releases.
+                </span>
+              </div>
+              <div className="field">
+                <label htmlFor="set-dupwin">Look back over finished jobs (days, 0 = all)</label>
+                <input
+                  id="set-dupwin"
+                  type="number"
+                  min={0}
+                  max={3650}
+                  value={data.duplicate_window_days}
+                  aria-invalid={Boolean(fieldErrors['set-dupwin']) || undefined}
+                  aria-describedby={fieldErrors['set-dupwin'] ? 'set-dupwin-err' : undefined}
+                  onChange={(e) => setData({ ...data, duplicate_window_days: parseInt(e.target.value, 10) || 0 })}
+                />
+                {fieldErrors['set-dupwin'] && <p id="set-dupwin-err" className="field-error">{fieldErrors['set-dupwin']}</p>}
+              </div>
+              <div className="field">
+                <label htmlFor="set-unwanted">Unwanted file extensions</label>
+                <input
+                  id="set-unwanted"
+                  type="text"
+                  className="mono"
+                  placeholder="exe, lnk, scr"
+                  value={unwanted}
+                  aria-invalid={Boolean(fieldErrors['set-unwanted']) || undefined}
+                  aria-describedby={fieldErrors['set-unwanted'] ? 'set-unwanted-err' : 'set-unwanted-help'}
+                  onChange={(e) => setUnwanted(e.target.value)}
+                />
+                <span id="set-unwanted-help" className="field-help">Checked after unpacking, so files inside archives count too.</span>
+                {fieldErrors['set-unwanted'] && <p id="set-unwanted-err" className="field-error">{fieldErrors['set-unwanted']}</p>}
+              </div>
+              <div className="field">
+                <label htmlFor="set-unwantedmode">When a release contains one</label>
+                <select
+                  id="set-unwantedmode"
+                  value={data.unwanted_mode}
+                  onChange={(e) => setData({ ...data, unwanted_mode: e.target.value as SettingsData['unwanted_mode'] })}
+                >
+                  <option value="reject">Fail the job (Sonarr/Radarr will try another release)</option>
+                  <option value="delete">Delete those files and keep the rest</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="set-samples">Sample videos</label>
+                <select
+                  id="set-samples"
+                  value={data.ignore_samples}
+                  aria-describedby="set-samples-help"
+                  onChange={(e) => setData({ ...data, ignore_samples: e.target.value as SettingsData['ignore_samples'] })}
+                >
+                  <option value="off">Treat as extras (follow the category's keep-extras setting)</option>
+                  <option value="delete">Always delete</option>
+                </select>
+                <span id="set-samples-help" className="field-help">Samples never count as the main file, so they never hold up an import.</span>
+              </div>
+              <div className="field">
+                <label htmlFor="set-pwlist">Saved archive passwords ({data.saved_password_count} saved)</label>
+                <textarea
+                  id="set-pwlist"
+                  className="mono"
+                  rows={3}
+                  placeholder={newPasswords === null ? 'Saved passwords are never shown. Type a new list to replace them, one per line.' : 'One password per line'}
+                  value={newPasswords ?? ''}
+                  aria-describedby="set-pwlist-help"
+                  onChange={(e) => setNewPasswords(e.target.value)}
+                />
+                <span id="set-pwlist-help" className="field-help">
+                  Tried on encrypted archives before a job waits for a password. Leave untouched to keep the saved list; clear it and save to remove them.
+                </span>
+              </div>
+              <div className="field">
+                <label htmlFor="set-histdays">Hide finished history after (days, 0 = keep)</label>
+                <input
+                  id="set-histdays"
+                  type="number"
+                  min={0}
+                  max={36500}
+                  value={data.history_retention_days}
+                  aria-invalid={Boolean(fieldErrors['set-histdays']) || undefined}
+                  aria-describedby={fieldErrors['set-histdays'] ? 'set-histdays-err' : 'set-hist-help'}
+                  onChange={(e) => setData({ ...data, history_retention_days: parseInt(e.target.value, 10) || 0 })}
+                />
+                {fieldErrors['set-histdays'] && <p id="set-histdays-err" className="field-error">{fieldErrors['set-histdays']}</p>}
+              </div>
+              <div className="field">
+                <label htmlFor="set-histcount">Keep only the newest (rows, 0 = all)</label>
+                <input
+                  id="set-histcount"
+                  type="number"
+                  min={0}
+                  max={100000}
+                  value={data.history_retention_count}
+                  aria-invalid={Boolean(fieldErrors['set-histcount']) || undefined}
+                  aria-describedby={fieldErrors['set-histcount'] ? 'set-histcount-err' : 'set-hist-help'}
+                  onChange={(e) => setData({ ...data, history_retention_count: parseInt(e.target.value, 10) || 0 })}
+                />
+                <span id="set-hist-help" className="field-help">
+                  Only jobs with nothing left on disk are hidden: imported, failed or discarded. Output still waiting for an import stays.
+                </span>
+                {fieldErrors['set-histcount'] && <p id="set-histcount-err" className="field-error">{fieldErrors['set-histcount']}</p>}
               </div>
             </div>
           </section>

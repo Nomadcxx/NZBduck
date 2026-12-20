@@ -133,6 +133,9 @@ export const HistoryView: React.FC<Props> = ({ items, categories, onRefresh, onN
   const [search, setSearch] = useState('');
   const [detail, setDetail] = useState<HistoryDetail | null>(null);
   const [retryTarget, setRetryTarget] = useState<HistoryItem | null>(null);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [batchHide, setBatchHide] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [retryPw, setRetryPw] = useState('');
   const [claimTarget, setClaimTarget] = useState<HistoryItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<HistoryItem | null>(null);
@@ -196,6 +199,27 @@ export const HistoryView: React.FC<Props> = ({ items, categories, onRefresh, onN
     } finally {
       setBusy(false);
     }
+  };
+
+  // Selection follows the filtered list, so hidden rows never act.
+  const shownIds = new Set(filtered.map((i) => i.id));
+  const chosen = [...selected].filter((id) => shownIds.has(id));
+  const retryable = chosen.filter((id) => filtered.find((i) => i.id === id)?.can_retry);
+
+  const runBatch = async (label: string, ids: number[], request: (id: number) => Promise<unknown>) => {
+    setBatchBusy(true);
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        await request(id);
+      } catch {
+        failed++;
+      }
+    }
+    setBatchBusy(false);
+    setSelected(new Set());
+    onNotify(failed > 0 ? `${label}: ${ids.length - failed} done, ${failed} failed` : `${label}: ${ids.length}`, failed > 0);
+    onRefresh();
   };
 
   const badgeClass = (st: string) => {
@@ -301,7 +325,43 @@ export const HistoryView: React.FC<Props> = ({ items, categories, onRefresh, onN
           )}
         </div>
       ) : (
-        <section className="list-surface" role="list" aria-label="History entries">
+        <section className="list-surface" aria-label="History entries">
+          <div className="list-surface-head">
+            <label className="checkbox-row" style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-secondary)' }}>
+              <input
+                type="checkbox"
+                aria-label="Select all shown history entries"
+                checked={filtered.length > 0 && chosen.length === filtered.length}
+                onChange={(e) => setSelected(e.target.checked ? new Set(filtered.map((i) => i.id)) : new Set())}
+              />
+              <span>{filtered.length} {filtered.length === 1 ? 'entry' : 'entries'}</span>
+            </label>
+          </div>
+          {chosen.length > 0 && (
+            <div className="batch-bar" role="toolbar" aria-label="Actions for selected history entries">
+              <strong className="tabular">{chosen.length} selected</strong>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={batchBusy || retryable.length === 0}
+                title={retryable.length === 0 ? 'None of the selected jobs can be retried' : undefined}
+                onClick={() =>
+                  runBatch('Re-queued', retryable, (id) =>
+                    apiFetch(`/api/v1/history/${id}/retry`, { method: 'POST', body: JSON.stringify({ password: '' }) }),
+                  )
+                }
+              >
+                <IconRefresh size={13} /> Retry {retryable.length > 0 && retryable.length < chosen.length ? `(${retryable.length})` : ''}
+              </button>
+              <button type="button" className="btn btn-xs" disabled={batchBusy} onClick={() => setBatchHide(true)}>
+                Hide rows
+              </button>
+              <button type="button" className="btn btn-xs btn-ghost" onClick={() => setSelected(new Set())}>
+                Clear
+              </button>
+            </div>
+          )}
+          <div role="list">
           {filtered.map((item) => {
             const avgSpeed =
               item.download_seconds > 0 && item.bytes > 0
@@ -318,6 +378,20 @@ export const HistoryView: React.FC<Props> = ({ items, categories, onRefresh, onN
             return (
               <article key={item.id} role="listitem" className="history-row">
                 <div className="history-row-main">
+                  <input
+                    type="checkbox"
+                    className="row-select"
+                    aria-label={`Select ${item.name}`}
+                    checked={selected.has(item.id)}
+                    onChange={() =>
+                      setSelected((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(item.id)) next.delete(item.id);
+                        else next.add(item.id);
+                        return next;
+                      })
+                    }
+                  />
                   <div className={`state-glyph ${glyphClass}`} aria-hidden="true">
                     {item.state === 'failed' ? <IconAlert size={17} /> : <IconCheck size={17} />}
                   </div>
@@ -419,6 +493,7 @@ export const HistoryView: React.FC<Props> = ({ items, categories, onRefresh, onN
               </article>
             );
           })}
+          </div>
         </section>
       )}
 
@@ -729,6 +804,18 @@ export const HistoryView: React.FC<Props> = ({ items, categories, onRefresh, onN
           </div>
         )}
       </Modal>
+      <ConfirmDialog
+        open={batchHide}
+        title="Hide Selected History"
+        description={`Hide ${chosen.length} history ${chosen.length === 1 ? 'row' : 'rows'}? Published files stay where they are; use a row's delete action to remove files.`}
+        confirmLabel="Hide Rows"
+        busy={batchBusy}
+        onConfirm={async () => {
+          await runBatch('Hidden', chosen, (id) => apiFetch(`/api/v1/history/${id}?del_files=0`, { method: 'DELETE' }));
+          setBatchHide(false);
+        }}
+        onCancel={() => setBatchHide(false)}
+      />
     </div>
   );
 };

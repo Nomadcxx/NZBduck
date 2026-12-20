@@ -16,19 +16,12 @@ interface Props {
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
-interface EditServer {
-  name: string;
-  address: string;
-  username: string;
+interface EditServer extends ServerView {
   password: string;
   keep_password: boolean;
-  has_password: boolean;
-  connections: number;
-  backup: boolean;
-  plaintext: boolean;
-  retention: number;
-  enabled: boolean;
 }
+
+const GiB = 1024 * 1024 * 1024;
 
 const emptyServer = (): EditServer => ({
   name: '',
@@ -42,6 +35,12 @@ const emptyServer = (): EditServer => ({
   plaintext: false,
   retention: 0,
   enabled: true,
+  priority: 0,
+  quota_bytes: 0,
+  quota_reset_day: 0,
+  quota_used: 0,
+  expire_date: '',
+  active_connections: 0,
 });
 
 function validateServer(draft: EditServer): { fieldErrors: Record<string, string>; list: FormFieldError[] } {
@@ -65,6 +64,18 @@ function validateServer(draft: EditServer): { fieldErrors: Record<string, string
   }
   if (!Number.isInteger(draft.retention) || draft.retention < 0 || draft.retention > 100000) {
     add('srv-ret', 'Retention must be between 0 and 100000 days.');
+  }
+  if (!Number.isInteger(draft.priority) || draft.priority < 0 || draft.priority > 99) {
+    add('srv-prio', 'Priority must be a whole number from 0 (main) to 99.');
+  }
+  if (!(draft.quota_bytes >= 0)) {
+    add('srv-quota', 'Quota must be 0 (none) or a positive size.');
+  }
+  if (!Number.isInteger(draft.quota_reset_day) || draft.quota_reset_day < 0 || draft.quota_reset_day > 31) {
+    add('srv-reset', 'Reset day must be 0 (never) or a day of the month from 1 to 31.');
+  }
+  if (draft.expire_date && !/^\d{4}-\d{2}-\d{2}$/.test(draft.expire_date)) {
+    add('srv-expire', 'Expiry date must look like 2027-01-31.');
   }
   const hasCreds = draft.username.trim() !== '' || draft.password !== '' || draft.keep_password;
   if (draft.plaintext && hasCreds) {
@@ -232,10 +243,14 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
             password: s.password,
             keep_password: s.keep_password && s.password === '',
             connections: Number(s.connections) || 4,
-            backup: s.backup,
+            backup: s.priority > 0,
             plaintext: s.plaintext,
             retention: Number(s.retention) || 0,
             enabled: s.enabled,
+            priority: s.priority,
+            quota_bytes: Math.round(s.quota_bytes),
+            quota_reset_day: s.quota_reset_day,
+            expire_date: s.expire_date,
           })),
         }),
       });
@@ -303,6 +318,8 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
 
   const serverToRemove = removeIdx !== null ? servers[removeIdx] : null;
   const maxConn = Math.max(50, ...servers.map((s) => s.connections || 0));
+  // The lowest enabled priority forms the main tier, as in the downloader.
+  const mainPriority = Math.min(...servers.filter((x) => x.enabled).map((x) => x.priority), 99);
   const totalConn = servers.filter((s) => s.enabled).reduce((acc, s) => acc + (s.connections || 0), 0);
 
   return (
@@ -388,8 +405,8 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <span className={`live-dot ${s.enabled ? '' : 'paused'}`} aria-hidden="true" />
                       <h2 className="card-title">{label}</h2>
-                      <span className={s.backup ? 'badge badge-amber' : 'badge badge-sky'}>
-                        {s.backup ? 'Backup' : 'Primary'}
+                      <span className={`badge ${s.priority === mainPriority ? 'badge-sky' : 'badge-amber'} tabular`}>
+                        {s.priority === mainPriority ? 'Main' : `Backup · priority ${s.priority}`}
                       </span>
                       <span className={s.plaintext ? 'badge badge-amber' : 'badge badge-green'}>
                         {s.plaintext ? (
@@ -401,6 +418,9 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
                       {!s.enabled && <span className="badge badge-muted">Disabled</span>}
                     </div>
                     <div className="field-help mono">{s.address}</div>
+                    {s.unavailable && (
+                      <div className="field-error" role="status">Skipped by downloads: {s.unavailable}</div>
+                    )}
                   </div>
 
                   <div style={{ display: 'flex', gap: 4 }}>
@@ -428,16 +448,44 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
                     <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>Connection pool</span>
-                    <span className="mono tabular" style={{ fontWeight: 700 }}>{s.connections} threads</span>
+                    <span className="mono tabular" style={{ fontWeight: 700 }}>
+                      {s.active_connections > 0 ? `${s.active_connections} / ${s.connections} active` : `${s.connections} connections`}
+                    </span>
                   </div>
                   <div className="m3-progress" aria-hidden="true">
                     <div
-                      className={`m3-prog-fill ${s.backup ? 'state-held' : 'state-downloading'}`}
+                      className={`m3-prog-fill ${s.priority !== mainPriority ? 'state-held' : 'state-downloading'}`}
                       style={{ width: `${poolPct}%` }}
                     />
                     {poolPct < 100 && <div className="m3-prog-track" />}
                   </div>
                 </div>
+
+                {s.quota_bytes > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                      <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>
+                        Quota{s.quota_reset_day > 0 ? ` · resets on day ${s.quota_reset_day}` : ' · never resets'}
+                      </span>
+                      <span className="mono tabular" style={{ fontWeight: 700 }}>
+                        {formatBytes(s.quota_used)} / {formatBytes(s.quota_bytes)}
+                      </span>
+                    </div>
+                    <div
+                      className="m3-progress"
+                      role="progressbar"
+                      aria-label={`${label} quota used`}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.min(100, Math.round((s.quota_used / s.quota_bytes) * 100))}
+                    >
+                      <div
+                        className={`m3-prog-fill ${s.quota_used >= s.quota_bytes * 0.9 ? 'state-held' : 'state-downloading'}`}
+                        style={{ width: `${Math.min(100, (s.quota_used / s.quota_bytes) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div
                   style={{
@@ -463,6 +511,7 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
                     {s.retention > 0 && (
                       <span className="badge badge-muted tabular">{s.retention}d retention</span>
                     )}
+                    {s.expire_date && <span className="badge badge-muted tabular">Expires {s.expire_date}</span>}
                   </div>
                 </div>
               </article>
@@ -597,6 +646,71 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
                 <p id="srv-ret-err" className="field-error">{fieldErrors['srv-ret']}</p>
               )}
             </div>
+            <div className="field">
+              <label htmlFor="srv-prio">Priority (0 = main, higher = backup)</label>
+              <input
+                id="srv-prio"
+                type="number"
+                min={0}
+                max={99}
+                value={draft.priority}
+                aria-invalid={Boolean(fieldErrors['srv-prio']) || undefined}
+                aria-describedby={fieldErrors['srv-prio'] ? 'srv-prio-err' : 'srv-prio-help'}
+                onChange={(e) => setDraft({ ...draft, priority: parseInt(e.target.value, 10) || 0 })}
+              />
+              <span id="srv-prio-help" className="field-help">
+                The lowest number is the main server. Others are tried in order when it is missing an article.
+              </span>
+              {fieldErrors['srv-prio'] && (
+                <p id="srv-prio-err" className="field-error">{fieldErrors['srv-prio']}</p>
+              )}
+            </div>
+            <div className="field">
+              <label htmlFor="srv-expire">Account expiry date (optional)</label>
+              <input
+                id="srv-expire"
+                type="date"
+                value={draft.expire_date}
+                aria-invalid={Boolean(fieldErrors['srv-expire']) || undefined}
+                aria-describedby={fieldErrors['srv-expire'] ? 'srv-expire-err' : undefined}
+                onChange={(e) => setDraft({ ...draft, expire_date: e.target.value })}
+              />
+              {fieldErrors['srv-expire'] && (
+                <p id="srv-expire-err" className="field-error">{fieldErrors['srv-expire']}</p>
+              )}
+            </div>
+            <div className="field">
+              <label htmlFor="srv-quota">Data quota (GiB, 0 = none)</label>
+              <input
+                id="srv-quota"
+                type="number"
+                min={0}
+                step="any"
+                value={draft.quota_bytes > 0 ? Number((draft.quota_bytes / GiB).toFixed(2)) : 0}
+                aria-invalid={Boolean(fieldErrors['srv-quota']) || undefined}
+                aria-describedby={fieldErrors['srv-quota'] ? 'srv-quota-err' : undefined}
+                onChange={(e) => setDraft({ ...draft, quota_bytes: Math.max(0, parseFloat(e.target.value) || 0) * GiB })}
+              />
+              {fieldErrors['srv-quota'] && (
+                <p id="srv-quota-err" className="field-error">{fieldErrors['srv-quota']}</p>
+              )}
+            </div>
+            <div className="field">
+              <label htmlFor="srv-reset">Quota reset day (1-31, 0 = never)</label>
+              <input
+                id="srv-reset"
+                type="number"
+                min={0}
+                max={31}
+                value={draft.quota_reset_day}
+                aria-invalid={Boolean(fieldErrors['srv-reset']) || undefined}
+                aria-describedby={fieldErrors['srv-reset'] ? 'srv-reset-err' : undefined}
+                onChange={(e) => setDraft({ ...draft, quota_reset_day: parseInt(e.target.value, 10) || 0 })}
+              />
+              {fieldErrors['srv-reset'] && (
+                <p id="srv-reset-err" className="field-error">{fieldErrors['srv-reset']}</p>
+              )}
+            </div>
           </div>
 
           <fieldset className="field-group">
@@ -609,14 +723,6 @@ export const ServersView: React.FC<Props> = ({ onNotify }) => {
                   onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
                 />
                 <span>Enabled</span>
-              </label>
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={draft.backup}
-                  onChange={(e) => setDraft({ ...draft, backup: e.target.checked })}
-                />
-                <span>Backup / Fill server</span>
               </label>
               <label className="checkbox-row">
                 <input

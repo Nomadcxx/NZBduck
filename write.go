@@ -734,7 +734,11 @@ func article(ctx context.Context, c *nntppool.Client, s segment, timing *downloa
 			}
 		}
 		part, cancel := context.WithTimeout(ctx, segmentTimeout)
-		body, err = c.Fetch(part, nntppool.Req{MessageID: s.ID, Writer: buf})
+		req := nntppool.Req{MessageID: s.ID, Writer: buf}
+		if s.Date > 0 {
+			req.ArticleDate = time.Unix(s.Date, 0)
+		}
+		body, err = c.Fetch(part, req)
 		cancel()
 		if err == nil || ctx.Err() != nil || errors.Is(err, nntppool.ErrCRCMismatch) || errors.Is(err, nntppool.ErrArticleNotFound) {
 			break

@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -24,7 +25,10 @@ type nzb struct {
 		Value string `xml:",chardata"`
 	} `xml:"head>meta"`
 	Files []struct {
-		Subject  string    `xml:"subject,attr"`
+		Subject string `xml:"subject,attr"`
+		// Date is the Unix posting time, which server retention compares. A
+		// malformed one is ignored rather than refusing the NZB.
+		Date     string    `xml:"date,attr"`
 		Segments []segment `xml:"segments>segment"`
 	} `xml:"file"`
 
@@ -36,6 +40,8 @@ type segment struct {
 	Number int    `xml:"number,attr"`
 	Bytes  int64  `xml:"bytes,attr"`
 	ID     string `xml:",chardata"`
+	// Date copies the file's posting time onto each article.
+	Date int64 `xml:"-"`
 }
 
 // Decode exactly one document. xml.Unmarshal accepts trailing documents.
@@ -75,6 +81,10 @@ func parseNZB(data []byte) (*nzb, error) {
 			return nil, fmt.Errorf("file %d has no segments", i+1)
 		}
 		slices.SortFunc(f.Segments, func(a, b segment) int { return cmp.Compare(a.Number, b.Number) })
+		date, err := strconv.ParseInt(strings.TrimSpace(f.Date), 10, 64)
+		if err != nil || date < 0 {
+			date = 0
+		}
 		for j := range f.Segments {
 			s := &f.Segments[j]
 			if s.Number != j+1 {
@@ -87,6 +97,7 @@ func parseNZB(data []byte) (*nzb, error) {
 			if !validArticleID(s.ID) {
 				return nil, fmt.Errorf("file %d segment %d has invalid article ID", i+1, s.Number)
 			}
+			s.Date = date
 			n.Bytes += s.Bytes
 			n.Articles++
 		}

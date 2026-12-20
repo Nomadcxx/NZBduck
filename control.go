@@ -108,8 +108,9 @@ func enqueueBytes(db *sql.DB, state *os.File, name string, data []byte, cat stri
 		name = "unnamed.nzb"
 	}
 	var id int64
-	err = tx.QueryRow(`INSERT INTO jobs(name, files, articles, bytes, nzb, category, priority, password)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, name, len(n.Files), n.Articles, n.Bytes, data, cat, priority, password).Scan(&id)
+	hash := contentHash(n)
+	err = tx.QueryRow(`INSERT INTO jobs(name, files, articles, bytes, nzb, category, priority, password, nzb_hash)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, name, len(n.Files), n.Articles, n.Bytes, data, cat, priority, password, hash).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
@@ -118,6 +119,32 @@ func enqueueBytes(db *sql.DB, state *os.File, name string, data []byte, cat stri
 	}
 	if err = newAttempt(tx, id); err != nil {
 		return 0, err
+	}
+	if mode := cfg.duplicateMode(); mode != "off" {
+		dup, err := findDuplicate(tx, id, name, hash, cfg.duplicateWindow())
+		if err != nil {
+			return 0, err
+		}
+		if dup != 0 {
+			reason := fmt.Sprintf("duplicate of job %d", dup)
+			switch mode {
+			case "ignore":
+				return 0, errors.New(reason)
+			case "pause":
+				_, err = tx.Exec("UPDATE jobs SET state='held',reason=? WHERE id=?", reason+"; resume to download it anyway", id)
+			case "fail":
+				// The attempt never ran, so nothing needs cleanup, and its
+				// outcome stays out of the repeat-failure cap.
+				if _, err = tx.Exec("UPDATE jobs SET state='failed',reason=? WHERE id=?", reason, id); err == nil {
+					_, err = tx.Exec(`UPDATE attempts SET outcome='duplicate',ended_at=unixepoch(),cleanup_reason=?,cleaned_at=unixepoch()
+						WHERE id=(SELECT attempt FROM jobs WHERE id=?)`, reason, id)
+				}
+			}
+			if err == nil {
+				err = tx.Commit()
+			}
+			return id, err
+		}
 	}
 	until, reason, err := capHoldWith(tx, name, cfg.failureCap(), cfg.failureWindowSeconds())
 	if err == nil && until > 0 {
@@ -336,6 +363,9 @@ func changeCategory(db *sql.DB, id int64, cat string) error {
 
 // renameJob updates a queued job's display name (and optionally its archive password).
 func renameJob(db *sql.DB, id int64, name, password string) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("invalid job name")
+	}
 	name = cleanJobName(name)
 	if name == "" || len(name) > 240 || strings.ContainsAny(name, "\x00\r\n") {
 		return errors.New("invalid job name")
@@ -360,6 +390,82 @@ func renameJob(db *sql.DB, id int64, name, password string) error {
 		}
 		return nil
 	})
+}
+
+// jobFile is one NZB file of a job with its download progress.
+type jobFile struct {
+	Index  int    `json:"index"`
+	Name   string `json:"name"`
+	Bytes  int64  `json:"bytes"`
+	Done   int64  `json:"done_bytes"`
+	Status string `json:"status"` // queued, downloading or finished
+	Parity bool   `json:"parity"`
+}
+
+// jobFiles lists a job's files in NZB order. Progress counts finished files
+// and the verified segments of unfinished ones.
+func jobFiles(db queryer, id int64) ([]jobFile, error) {
+	var data []byte
+	var attempt int64
+	if err := db.QueryRow("SELECT coalesce(attempt,0), nzb FROM jobs WHERE id=?", id).Scan(&attempt, &data); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, errors.New("job not found")
+		}
+		return nil, err
+	}
+	n, err := parseNZB(data)
+	if err != nil {
+		return nil, errors.New("NZB unavailable")
+	}
+	complete, partial := map[int]bool{}, map[int]int64{}
+	rows, err := db.Query("SELECT idx, complete FROM files WHERE attempt=? AND idx<? AND disposed_at IS NULL", attempt, derivedBase)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var idx int
+		var comp bool
+		if err = rows.Scan(&idx, &comp); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		complete[idx] = comp
+	}
+	rows.Close()
+	rows, err = db.Query("SELECT idx, sum(size) FROM segments WHERE attempt=? GROUP BY idx", attempt)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var idx int
+		var size int64
+		if err = rows.Scan(&idx, &size); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		partial[idx] = size
+	}
+	rows.Close()
+	files := make([]jobFile, 0, len(n.Files))
+	for i, f := range n.Files {
+		var total int64
+		for _, seg := range f.Segments {
+			total += seg.Bytes
+		}
+		name := cleanJobName(subjectName(f.Subject))
+		if name == "" {
+			name = fmt.Sprintf("file-%03d", i+1)
+		}
+		jf := jobFile{Index: i, Name: name, Bytes: total, Status: "queued", Parity: isPAR2VolumeName(name) || strings.HasSuffix(strings.ToLower(name), ".par2")}
+		switch {
+		case complete[i]:
+			jf.Done, jf.Status = total, "finished"
+		case partial[i] > 0:
+			jf.Done, jf.Status = min(partial[i], total), "downloading"
+		}
+		files = append(files, jf)
+	}
+	return files, nil
 }
 
 // reorderJob moves job id to 0-based targetIdx in the active queue order,
@@ -586,6 +692,35 @@ func pruneRetainedNZBs(db *sql.DB, retentionDays int) error {
 	_, err := db.Exec(`UPDATE jobs SET nzb=X'' WHERE length(nzb)>0 AND state IN ('failed','claimed','discarded')
 		AND coalesce((SELECT ended_at FROM attempts WHERE id=jobs.attempt), added_at) < ?`, cutoff)
 	return err
+}
+
+// setJobPP sets a queued job's post-processing mode before its post-processing
+// starts. It reports whether the job was still eligible.
+func setJobPP(db *sql.DB, id int64, pp int) (bool, error) {
+	n, err := affected(db.Exec("UPDATE jobs SET pp=? WHERE id=? AND state IN ('waiting','checking','downloading','held','verifying')", pp, id))
+	return n == 1, err
+}
+
+// pruneHistory hides finished history rows older than days or beyond the
+// newest count. Only rows with nothing left on disk qualify: claimed output
+// has moved, and failed or discarded jobs published nothing. Completed jobs
+// whose output still waits for an importer stay visible.
+func pruneHistory(db *sql.DB, days, count int) error {
+	const done = "hidden=0 AND state IN ('failed','claimed','discarded')"
+	if days > 0 {
+		cutoff := time.Now().Unix() - int64(days)*86400
+		if _, err := db.Exec(`UPDATE jobs SET hidden=1 WHERE `+done+`
+			AND coalesce((SELECT ended_at FROM attempts WHERE id=jobs.attempt), added_at) < ?`, cutoff); err != nil {
+			return err
+		}
+	}
+	if count > 0 {
+		if _, err := db.Exec(`UPDATE jobs SET hidden=1 WHERE `+done+` AND id NOT IN
+			(SELECT id FROM jobs WHERE hidden=0 AND state IN ('failed','completed','claimed','discarded') ORDER BY id DESC LIMIT ?)`, count); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // attemptDownloadedBytes estimates already-downloaded bytes for an attempt from
