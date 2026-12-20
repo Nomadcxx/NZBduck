@@ -147,6 +147,8 @@ func TestDuplicateDetection(t *testing.T) {
 		return strings.TrimSpace(out.String()), err
 	}
 	ep := e.nntp.post("Show.S01E01.mkv", []byte("episode"), 7)
+	// The same episode in another quality: different articles.
+	ep720 := e.nntp.post("Show.S01E01.720p.mkv", []byte("episode 720p"), 12)
 	other := e.nntp.post("Other.mkv", []byte("other"), 5)
 
 	// Off by default: the same release queues twice.
@@ -159,17 +161,45 @@ func TestDuplicateDetection(t *testing.T) {
 
 	e.configure("duplicate_mode = 'pause'")
 	e.call("discard", second)
-	// The same episode in another quality, and the same articles under a new name.
-	for _, name := range []string{"Show.S01E01.720p.nzb", "renamed-upload.nzb"} {
-		id, err := add(name, ep)
-		e.must(err)
-		j := e.job(mustID(t, id))
-		if j.State != "held" || !strings.Contains(j.Reason, "duplicate of job "+first) {
-			t.Fatalf("%s: %+v", name, j)
-		}
+	// Exact matching catches the same articles under any name.
+	id, err := add("renamed-upload.nzb", ep)
+	e.must(err)
+	if j := e.job(mustID(t, id)); j.State != "held" || !strings.Contains(j.Reason, "duplicate of job "+first+" (same NZB)") {
+		t.Fatalf("exact repeat: %+v", j)
 	}
+	e.call("discard", id)
+	// Smart matching is off, so an upgrade of the same episode queues.
+	upgrade, err := add("Show.S01E01.720p.nzb", ep720)
+	if err != nil || e.job(mustID(t, upgrade)).State != "waiting" {
+		t.Fatalf("upgrade held with smart matching off: %v %+v", err, e.job(mustID(t, upgrade)))
+	}
+	e.call("discard", upgrade)
 	if id, err := add("Unrelated.S02E05.nzb", other); err != nil || e.job(mustID(t, id)).State != "waiting" {
 		t.Fatalf("unrelated release held: %v %+v", err, e.job(mustID(t, id)))
+	}
+
+	// Smart matching alone catches the other quality but leaves a renamed exact repeat.
+	e.configure("smart_duplicate_mode = 'pause'")
+	id, err = add("Show.S01E01.720p.nzb", ep720)
+	e.must(err)
+	if j := e.job(mustID(t, id)); j.State != "held" || !strings.Contains(j.Reason, "duplicate of job "+first+" (same episode or movie)") {
+		t.Fatalf("smart match: %+v", j)
+	}
+	e.call("discard", id)
+	if id, err := add("renamed-upload.nzb", ep); err != nil || e.job(mustID(t, id)).State != "waiting" {
+		t.Fatalf("exact repeat held with exact matching off: %v %+v", err, e.job(mustID(t, id)))
+	} else {
+		e.call("discard", id)
+	}
+
+	// Both on: an exact match takes the exact mode.
+	e.configure("duplicate_mode = 'fail'", "smart_duplicate_mode = 'pause'")
+	id, err = add("Show.S01E01.1080p.nzb", ep)
+	e.must(err)
+	var state, reason string
+	e.must(e.db().QueryRow("SELECT state, reason FROM jobs WHERE id=?", id).Scan(&state, &reason))
+	if state != "failed" || !strings.Contains(reason, "(same NZB)") {
+		t.Fatalf("exact over smart: %s %q", state, reason)
 	}
 
 	e.configure("duplicate_mode = 'ignore'")
@@ -182,9 +212,9 @@ func TestDuplicateDetection(t *testing.T) {
 	}
 
 	e.configure("duplicate_mode = 'fail'")
-	id, err := add("Show.S01E01.HDTV.nzb", ep)
+	id, err = add("Show.S01E01.HDTV.nzb", ep)
 	e.must(err)
-	var state, reason, outcome string
+	var outcome string
 	e.must(e.db().QueryRow("SELECT j.state, j.reason, a.outcome FROM jobs j JOIN attempts a ON a.id=j.attempt WHERE j.id=?", id).Scan(&state, &reason, &outcome))
 	if state != "failed" || !strings.Contains(reason, "duplicate of job "+first) || outcome != "duplicate" {
 		t.Fatalf("fail mode: %s %q %s", state, reason, outcome)
@@ -198,8 +228,15 @@ func TestDuplicateDetection(t *testing.T) {
 	for _, q := range e.list("queue") {
 		e.call("discard", fmt.Sprint(q.ID))
 	}
-	if id, err := add("Show.S01E01.1080p.nzb", ep); err != nil || e.job(mustID(t, id)).State != "waiting" {
+	again, err := add("Show.S01E01.1080p.nzb", ep)
+	if err != nil || e.job(mustID(t, again)).State != "waiting" {
 		t.Fatalf("re-add after discard: %v", err)
+	}
+	// So may one whose finished job was deleted from history.
+	_, err = e.db().Exec("UPDATE jobs SET state='completed', hidden=1 WHERE id=?", mustID(t, again))
+	e.must(err)
+	if id, err := add("Show.S01E01.1080p.nzb", ep); err != nil || e.job(mustID(t, id)).State != "waiting" {
+		t.Fatalf("re-add after history delete: %v", err)
 	}
 }
 

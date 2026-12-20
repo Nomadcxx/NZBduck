@@ -184,7 +184,7 @@ func TestHistoryRetention(t *testing.T) {
 func TestSwitchSettingsAPI(t *testing.T) {
 	a := newAPIEnv(t, false)
 	code, out := a.native(http.MethodPut, "/api/v1/settings", map[string]any{
-		"duplicate_mode": "pause", "duplicate_window_days": 7,
+		"duplicate_mode": "pause", "smart_duplicate_mode": "fail", "duplicate_window_days": 7,
 		"unwanted_extensions": []string{"EXE", "lnk", "exe"}, "unwanted_mode": "delete", "ignore_samples": "delete",
 		"passwords": []string{"first-secret", "", "second-secret"}, "history_retention_days": 30,
 	})
@@ -192,7 +192,7 @@ func TestSwitchSettingsAPI(t *testing.T) {
 		t.Fatalf("put: %d %v", code, out)
 	}
 	_, out = a.native(http.MethodGet, "/api/v1/settings", nil)
-	if out["duplicate_mode"] != "pause" || out["duplicate_window_days"] != 7.0 || out["unwanted_mode"] != "delete" ||
+	if out["duplicate_mode"] != "pause" || out["smart_duplicate_mode"] != "fail" || out["duplicate_window_days"] != 7.0 || out["unwanted_mode"] != "delete" ||
 		out["ignore_samples"] != "delete" || out["saved_password_count"] != 2.0 || out["history_retention_days"] != 30.0 {
 		t.Fatalf("settings %v", out)
 	}
@@ -205,11 +205,12 @@ func TestSwitchSettingsAPI(t *testing.T) {
 		t.Fatal("saved passwords returned by the API")
 	}
 	misc := a.sabGet("mode=get_config&section=misc&apikey=" + a.apiKey)["config"].(map[string]any)["misc"].(map[string]any)
-	if misc["no_dupes"] != 2.0 || misc["history_retention_option"] != "days-archive" || misc["history_retention_number"] != 30.0 {
+	if misc["no_dupes"] != 2.0 || misc["no_smart_dupes"] != 3.0 || misc["history_retention_option"] != "days-archive" || misc["history_retention_number"] != 30.0 {
 		t.Fatalf("sab misc %v %v %v", misc["no_dupes"], misc["history_retention_option"], misc["history_retention_number"])
 	}
 	for _, bad := range []map[string]any{
 		{"duplicate_mode": "maybe"},
+		{"smart_duplicate_mode": "maybe"},
 		{"unwanted_extensions": []string{"tar.gz"}},
 		{"ignore_samples": "keep"},
 		{"history_retention_count": -1},

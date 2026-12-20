@@ -1376,6 +1376,7 @@ func (d *daemon) handleAPISettingsGet(w http.ResponseWriter, r *http.Request) {
 		"allow_private_urls":         cfg.AllowPrivateURLs,
 		"auth_username":              cfg.Auth.Username,
 		"duplicate_mode":             cfg.duplicateMode(),
+		"smart_duplicate_mode":       cfg.smartDuplicateMode(),
 		"duplicate_window_days":      int(cfg.duplicateWindow() / 86400),
 		"unwanted_extensions":        append([]string{}, cfg.UnwantedExtensions...),
 		"unwanted_mode":              cmp.Or(cfg.UnwantedMode, "reject"),
@@ -1404,6 +1405,7 @@ func (d *daemon) handleAPISettingsPut(w http.ResponseWriter, r *http.Request) {
 		NewPassword        string    `json:"new_password"`
 		CurrentPassword    string    `json:"current_password"`
 		DuplicateMode      *string   `json:"duplicate_mode"`
+		SmartDuplicateMode *string   `json:"smart_duplicate_mode"`
 		DuplicateWindow    *int      `json:"duplicate_window_days"`
 		UnwantedExtensions *[]string `json:"unwanted_extensions"`
 		UnwantedMode       *string   `json:"unwanted_mode"`
@@ -1459,6 +1461,9 @@ func (d *daemon) handleAPISettingsPut(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.DuplicateMode != nil {
 			c.DuplicateMode = *req.DuplicateMode
+		}
+		if req.SmartDuplicateMode != nil {
+			c.SmartDuplicateMode = *req.SmartDuplicateMode
 		}
 		if req.DuplicateWindow != nil {
 			v := *req.DuplicateWindow

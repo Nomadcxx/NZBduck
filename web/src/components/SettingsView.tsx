@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   apiDownload,
   apiFetch,
+  DuplicateMode,
   formatTimestamp,
   LogEntry,
   ImportPreview,
@@ -30,6 +31,15 @@ import {
 } from '../icons';
 import { ConfirmDialog, ErrorSummary, FormFieldError } from './Modal';
 import { TestAll } from './ServersView';
+
+const dupOptions = (
+  <>
+    <option value="off">Download it anyway (off)</option>
+    <option value="pause">Add it paused</option>
+    <option value="fail">Add it straight to history as failed</option>
+    <option value="ignore">Refuse it</option>
+  </>
+);
 
 interface NotifyProps {
   onNotify: (msg: string, isError?: boolean) => void;
@@ -177,6 +187,7 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
             current_password: curPw,
             new_password: newPw,
             duplicate_mode: data.duplicate_mode,
+            smart_duplicate_mode: data.smart_duplicate_mode,
             duplicate_window_days: data.duplicate_window_days,
             unwanted_extensions: unwantedList(),
             unwanted_mode: data.unwanted_mode,
@@ -542,20 +553,31 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
 
             <div className="grid-2">
               <div className="field">
-                <label htmlFor="set-dup">When an NZB repeats a queued or recent release</label>
+                <label htmlFor="set-dup">When the same NZB is added again</label>
                 <select
                   id="set-dup"
                   value={data.duplicate_mode}
                   aria-describedby="set-dup-help"
-                  onChange={(e) => setData({ ...data, duplicate_mode: e.target.value as SettingsData['duplicate_mode'] })}
+                  onChange={(e) => setData({ ...data, duplicate_mode: e.target.value as DuplicateMode })}
                 >
-                  <option value="off">Download it anyway (off)</option>
-                  <option value="pause">Add it paused</option>
-                  <option value="fail">Add it straight to history as failed</option>
-                  <option value="ignore">Refuse it</option>
+                  {dupOptions}
                 </select>
                 <span id="set-dup-help" className="field-help">
-                  Matches the same articles, or the same episode or movie in any quality. Leave off if Sonarr or Radarr upgrade releases.
+                  Matches identical articles in a queued or recent job, such as one release grabbed twice.
+                </span>
+              </div>
+              <div className="field">
+                <label htmlFor="set-smartdup">When another release of the same episode or movie arrives</label>
+                <select
+                  id="set-smartdup"
+                  value={data.smart_duplicate_mode}
+                  aria-describedby="set-smartdup-help"
+                  onChange={(e) => setData({ ...data, smart_duplicate_mode: e.target.value as DuplicateMode })}
+                >
+                  {dupOptions}
+                </select>
+                <span id="set-smartdup-help" className="field-help">
+                  Matches by title in any quality. Leave off if Sonarr or Radarr upgrade releases, because it stops the upgrade.
                 </span>
               </div>
               <div className="field">

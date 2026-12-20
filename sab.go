@@ -16,6 +16,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// sabDupeModes maps duplicate modes to SABnzbd's no_dupes values.
+var sabDupeModes = map[string]int{"off": 0, "ignore": 1, "pause": 2, "fail": 3}
+
 func sabError(w http.ResponseWriter, msg string) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": false, "error": msg})
 }
@@ -1079,7 +1082,8 @@ func (d *daemon) sabGetConfig(w http.ResponseWriter, r *http.Request) {
 			"history_retention":        "0",
 			"history_retention_option": retentionOption,
 			"history_retention_number": retentionNumber,
-			"no_dupes":                 map[string]int{"off": 0, "ignore": 1, "pause": 2, "fail": 3}[cfg.duplicateMode()],
+			"no_dupes":                 sabDupeModes[cfg.duplicateMode()],
+			"no_smart_dupes":           sabDupeModes[cfg.smartDuplicateMode()],
 			"unwanted_extensions":      append([]string{}, cfg.UnwantedExtensions...),
 			"bandwidth_max":            bwMax,
 			"bandwidth_perc":           cfg.rateLimitPercent(),

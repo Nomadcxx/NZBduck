@@ -120,13 +120,16 @@ func enqueueBytes(db *sql.DB, state *os.File, name string, data []byte, cat stri
 	if err = newAttempt(tx, id); err != nil {
 		return 0, err
 	}
-	if mode := cfg.duplicateMode(); mode != "off" {
-		dup, err := findDuplicate(tx, id, name, hash, cfg.duplicateWindow())
+	if exactMode, smartMode := cfg.duplicateMode(), cfg.smartDuplicateMode(); exactMode != "off" || smartMode != "off" {
+		dup, exact, err := findDuplicate(tx, id, name, hash, cfg.duplicateWindow(), exactMode != "off", smartMode != "off")
 		if err != nil {
 			return 0, err
 		}
 		if dup != 0 {
-			reason := fmt.Sprintf("duplicate of job %d", dup)
+			mode, reason := smartMode, fmt.Sprintf("duplicate of job %d (same episode or movie)", dup)
+			if exact {
+				mode, reason = exactMode, fmt.Sprintf("duplicate of job %d (same NZB)", dup)
+			}
 			switch mode {
 			case "ignore":
 				return 0, errors.New(reason)

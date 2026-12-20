@@ -258,6 +258,8 @@ export interface CategoryView {
   webhook?: { url_masked?: string; has_secret: boolean };
 }
 
+export type DuplicateMode = 'off' | 'ignore' | 'pause' | 'fail';
+
 export interface SettingsView {
   listen: string;
   download_root: string;
@@ -278,7 +280,8 @@ export interface SettingsView {
   watch_rejected?: Array<{ name: string; reason: string }> | null;
   allow_private_urls: string[] | null;
   auth_username: string;
-  duplicate_mode: 'off' | 'ignore' | 'pause' | 'fail';
+  duplicate_mode: DuplicateMode;
+  smart_duplicate_mode: DuplicateMode;
   duplicate_window_days: number;
   unwanted_extensions: string[];
   unwanted_mode: 'reject' | 'delete';

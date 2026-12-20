@@ -214,8 +214,8 @@ func (d *daemon) handleAPIDiagnostics(w http.ResponseWriter, r *http.Request) {
 		"uptime":       snap.UptimeSeconds,
 		"settings": map[string]any{
 			"precheck": cfg.Precheck, "rate_limit_bytes": cfg.RateLimit, "rate_limit_percent": cfg.rateLimitPercent(),
-			"floor_bytes": cfg.Floor, "duplicate_mode": cfg.duplicateMode(), "watch_folder": cfg.WatchDir != "",
-			"notifications": len(cfg.Notifications), "schedules": len(cfg.Schedules), "rss_feeds": len(cfg.RSS),
+			"floor_bytes": cfg.Floor, "duplicate_mode": cfg.duplicateMode(), "smart_duplicate_mode": cfg.smartDuplicateMode(),
+			"watch_folder": cfg.WatchDir != "", "notifications": len(cfg.Notifications), "schedules": len(cfg.Schedules), "rss_feeds": len(cfg.RSS),
 			"ram_cache_bytes": cfg.RAMCacheBytes, "failure_cap": cfg.failureCap(),
 		},
 		"servers":         servers,

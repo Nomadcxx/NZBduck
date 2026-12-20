@@ -208,9 +208,12 @@ type config struct {
 	// RateLimit caps download speed in bytes per second. Zero means none.
 	RateLimit        int64 `toml:"rate_limit_bytes"`
 	RateLimitPercent *int  `toml:"rate_limit_percent,omitempty"`
-	// DuplicateMode handles an NZB that repeats a queued or recently finished
-	// release: "off" (default), "ignore" (refuse it), "pause" or "fail".
+	// DuplicateMode handles an NZB whose articles match a queued or recently
+	// finished job: "off" (default), "ignore" (refuse it), "pause" or "fail".
+	// SmartDuplicateMode does the same for another release of the same
+	// episode or movie. It also stops Sonarr and Radarr quality upgrades.
 	DuplicateMode       string `toml:"duplicate_mode,omitempty"`
+	SmartDuplicateMode  string `toml:"smart_duplicate_mode,omitempty"`
 	DuplicateWindowDays *int   `toml:"duplicate_window_days,omitempty"`
 	// UnwantedExtensions lists file types a release must not carry.
 	// UnwantedMode "reject" (default) fails the job; "delete" drops the files.
@@ -288,12 +291,8 @@ func (cfg config) unwanted() []string {
 	return out
 }
 
-func (cfg config) duplicateMode() string {
-	if cfg.DuplicateMode == "" {
-		return "off"
-	}
-	return cfg.DuplicateMode
-}
+func (cfg config) duplicateMode() string      { return cmp.Or(cfg.DuplicateMode, "off") }
+func (cfg config) smartDuplicateMode() string { return cmp.Or(cfg.SmartDuplicateMode, "off") }
 
 // duplicateWindow is how many seconds of finished history duplicate
 // detection searches. Zero searches all of it.
@@ -482,10 +481,12 @@ func validateConfig(cfg config) error {
 	if cfg.RateLimitPercent != nil && (*cfg.RateLimitPercent < 0 || *cfg.RateLimitPercent > 100) {
 		return errors.New("rate_limit_percent must be between 0 and 100")
 	}
-	switch cfg.DuplicateMode {
-	case "", "off", "ignore", "pause", "fail":
-	default:
-		return errors.New("duplicate_mode must be off, ignore, pause or fail")
+	for key, mode := range map[string]string{"duplicate_mode": cfg.DuplicateMode, "smart_duplicate_mode": cfg.SmartDuplicateMode} {
+		switch mode {
+		case "", "off", "ignore", "pause", "fail":
+		default:
+			return fmt.Errorf("%s must be off, ignore, pause or fail", key)
+		}
 	}
 	if cfg.DuplicateWindowDays != nil && (*cfg.DuplicateWindowDays < 0 || *cfg.DuplicateWindowDays > 3650) {
 		return errors.New("duplicate_window_days must be between 0 and 3650")
