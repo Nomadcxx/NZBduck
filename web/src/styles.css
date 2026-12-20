@@ -1680,6 +1680,37 @@ input.inline-pw-input {
   margin-top: 3px;
 }
 
+.rss-filter-row {
+  display: grid;
+  grid-template-columns: minmax(96px, 120px) minmax(0, 1fr) 80px 80px auto;
+  gap: 8px;
+  align-items: center;
+}
+
+@media (max-width: 560px) {
+  .rss-filter-row {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .rss-filter-row > * {
+    flex: 1 1 40%;
+    min-width: 0;
+    order: 4;
+  }
+  .rss-filter-row select {
+    flex-basis: 60%;
+    order: 1;
+  }
+  .rss-filter-row .btn-icon {
+    flex: 0 0 auto;
+    order: 2;
+  }
+  .rss-filter-row input[type='text'] {
+    flex-basis: 100%;
+    order: 3;
+  }
+}
+
 .warning-body {
   display: flex;
   flex-direction: column;

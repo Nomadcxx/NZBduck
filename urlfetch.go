@@ -195,7 +195,20 @@ func newSafeHTTPClient(allowPrivate []string, timeout time.Duration) (*http.Clie
 
 // fetchNZBURL downloads an NZB over HTTP(S) with SSRF checks on every dial and
 // redirect, bounded timeout, and bounded decoded size (maxNZBSize).
+// errURLTooLarge reports a response beyond the caller's limit.
+var errURLTooLarge = errors.New("URL response too large")
+
 func fetchNZBURL(ctx context.Context, rawURL string, allowPrivate []string) (string, []byte, error) {
+	name, data, err := fetchURL(ctx, rawURL, allowPrivate, maxNZBSize)
+	if errors.Is(err, errURLTooLarge) {
+		return "", nil, errNZBSize
+	}
+	return name, data, err
+}
+
+// fetchURL downloads at most limit bytes from an http(s) URL through the
+// SSRF-safe transport and names the file the server suggests.
+func fetchURL(ctx context.Context, rawURL string, allowPrivate []string, limit int64) (string, []byte, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Host == "" {
 		return "", nil, errors.New("invalid URL")
@@ -237,25 +250,25 @@ func fetchNZBURL(ctx context.Context, rawURL string, allowPrivate []string) (str
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", nil, fmt.Errorf("URL returned HTTP %d", resp.StatusCode)
 	}
-	if resp.ContentLength > maxNZBSize {
-		return "", nil, errNZBSize
+	if resp.ContentLength > limit {
+		return "", nil, errURLTooLarge
 	}
 
-	var reader io.Reader = io.LimitReader(resp.Body, maxNZBSize+1)
+	var reader io.Reader = io.LimitReader(resp.Body, limit+1)
 	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
 		gz, err := gzip.NewReader(reader)
 		if err != nil {
-			return "", nil, errors.New("invalid gzip NZB response")
+			return "", nil, errors.New("invalid gzip response")
 		}
 		defer gz.Close()
-		reader = io.LimitReader(gz, maxNZBSize+1)
+		reader = io.LimitReader(gz, limit+1)
 	}
 	data, err := io.ReadAll(reader)
 	if err != nil {
-		return "", nil, errors.New("failed reading NZB URL response")
+		return "", nil, errors.New("failed reading URL response")
 	}
-	if len(data) > maxNZBSize {
-		return "", nil, errNZBSize
+	if int64(len(data)) > limit {
+		return "", nil, errURLTooLarge
 	}
 	name := extractURLFilename(resp)
 	return name, data, nil

@@ -106,6 +106,9 @@ func (d *daemon) handleSAB(w http.ResponseWriter, r *http.Request) {
 		d.sabRetryAll(w, r)
 	case "get_config":
 		d.sabGetConfig(w, r)
+	case "rss_now":
+		d.readAllFeeds()
+		writeJSON(w, http.StatusOK, map[string]any{"status": true})
 	case "fullstatus", "status":
 		d.sabFullStatus(w, r)
 	case "get_cats":
@@ -1039,10 +1042,12 @@ func (d *daemon) sabGetConfig(w http.ResponseWriter, r *http.Request) {
 			"bandwidth_max":            bwMax,
 			"bandwidth_perc":           cfg.rateLimitPercent(),
 		},
-		"categories": cats,
-		"servers":    servers,
-		"schedules":  sabSchedulesConfig(cfg.Schedules),
-		"sorters":    []any{},
+		"categories":    cats,
+		"servers":       servers,
+		"schedules":     sabSchedulesConfig(cfg.Schedules),
+		"rss":           sabRSSConfig(cfg.RSS),
+		"notifications": sabNotificationsConfig(cfg.Notifications),
+		"sorters":       []any{},
 	}
 	// Like SAB, section and keyword narrow the reply. Unknown names give {}.
 	section, keyword := sabParam(r, "section"), sabParam(r, "keyword")
@@ -1334,4 +1339,16 @@ func formatUptime(secs int64) string {
 		return fmt.Sprintf("%dh %dm", h, m)
 	}
 	return fmt.Sprintf("%dm", m)
+}
+
+// sabNotificationsConfig lists notification channels without any secret.
+func sabNotificationsConfig(channels []notificationConfig) []map[string]any {
+	out := make([]map[string]any, 0, len(channels))
+	for _, n := range channels {
+		out = append(out, map[string]any{
+			"name": n.Name, "type": n.Type, "enable": sabBool(n.isEnabled()),
+			"events": append([]string{}, n.Events...), "categories": append([]string{}, n.Categories...),
+		})
+	}
+	return out
 }

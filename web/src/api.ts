@@ -528,3 +528,49 @@ export function formatTimestamp(unixSec?: number): string {
   if (!unixSec) return '—';
   return new Date(unixSec * 1000).toLocaleString();
 }
+
+export type RSSFilterMode = 'accept' | 'reject' | 'require';
+
+export interface RSSFilter {
+  mode: RSSFilterMode;
+  pattern: string;
+  min_bytes: number;
+  max_bytes: number;
+}
+
+export interface RSSFeedView {
+  id: string;
+  name: string;
+  /** Scheme and host only; the full URL usually carries an API key. */
+  url_masked: string;
+  has_url: boolean;
+  enabled: boolean;
+  interval_minutes: number;
+  category: string;
+  /** null follows the category's priority. */
+  priority: number | null;
+  filters: RSSFilter[];
+  stats: { last_read_at?: number; last_error?: string; items: number; queued: number };
+}
+
+export interface RSSResponse {
+  feeds: RSSFeedView[];
+  min_interval: number;
+}
+
+export interface RSSItem {
+  key: string;
+  title: string;
+  size?: number;
+  published?: number;
+  matched: boolean;
+  reason: string;
+  seen: boolean;
+  job?: number;
+}
+
+export interface RSSItemsResponse {
+  items: RSSItem[];
+  queued: number;
+  error?: string;
+}

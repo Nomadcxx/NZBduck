@@ -67,6 +67,12 @@ func (d *daemon) registerNativeAPI(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/schedules", d.requireWrite(d.handleAPISchedulesPut))
 	mux.HandleFunc("POST /api/v1/schedules/{id}/run", d.requireWrite(d.handleAPIScheduleRun))
 
+	mux.HandleFunc("GET /api/v1/rss", d.requireRead(d.handleAPIRSSGet))
+	mux.HandleFunc("PUT /api/v1/rss", d.requireWrite(d.handleAPIRSSPut))
+	mux.HandleFunc("POST /api/v1/rss/{id}/read", d.requireWrite(d.handleAPIRSSRead))
+	mux.HandleFunc("POST /api/v1/rss/{id}/preview", d.requireWrite(d.handleAPIRSSPreview))
+	mux.HandleFunc("POST /api/v1/rss/{id}/download", d.requireWrite(d.handleAPIRSSDownload))
+
 	mux.HandleFunc("GET /api/v1/categories", d.requireRead(d.handleAPICategoriesGet))
 	mux.HandleFunc("PUT /api/v1/categories/{name}", d.requireWrite(d.handleAPICategoryPut))
 	mux.HandleFunc("POST /api/v1/categories/{name}/bind", d.requireWrite(d.handleAPICategoryBind))

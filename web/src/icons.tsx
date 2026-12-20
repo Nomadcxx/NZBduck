@@ -384,3 +384,11 @@ export const IconGauge: React.FC<IconProps> = ({ size = 15, className }) => (
     <path d="M3.34 19a10 10 0 1 1 17.32 0" />
   </svg>
 );
+
+export const IconRSS: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg {...base(size, className)}>
+    <path d="M4 11a9 9 0 0 1 9 9" />
+    <path d="M4 4a16 16 0 0 1 16 16" />
+    <circle cx="5" cy="19" r="1" />
+  </svg>
+);

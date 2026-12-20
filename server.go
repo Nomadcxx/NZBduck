@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -50,6 +51,7 @@ type daemon struct {
 	loginLimiter  *loginRateLimiter
 	notifier      *notifier
 	scheduler     *scheduler
+	rss           *rssReader
 	wakeCh        chan struct{}
 	workerRunning atomic.Bool
 	httpMux       *http.ServeMux
@@ -76,6 +78,7 @@ func newDaemon(db *sql.DB, stateDir *os.File, statePath string, root *os.File, c
 	d.notifier = newNotifier(d.snapshot, d.logs)
 	d.tracker.setNotifier(d.emitNotification)
 	d.scheduler = newScheduler()
+	d.rss = newRSSReader()
 	d.tracker.setRateLimit(cfg.effectiveRateLimit())
 	d.buildRoutes()
 	return d, nil
@@ -178,6 +181,14 @@ func (d *daemon) syncLogSecretsLocked() {
 		}
 		if isSecretUserKey(n.Type) && n.UserKey != "" {
 			secrets = append(secrets, n.UserKey)
+		}
+	}
+	for _, f := range d.cfg.RSS {
+		if f.URL != "" {
+			secrets = append(secrets, f.URL)
+			if u, err := url.Parse(f.URL); err == nil && u.RawQuery != "" {
+				secrets = append(secrets, u.RawQuery)
+			}
 		}
 	}
 	d.logs.setSecrets(secrets...)
@@ -1048,6 +1059,7 @@ func runDaemon(ctx context.Context, db *sql.DB, stateDir *os.File, statePath str
 	defer stopNotify()
 	go d.alertLoop(ctx, logger)
 	go d.scheduleLoop(ctx, logger)
+	go d.rssLoop(ctx, logger)
 	d.emitNotification(notifyEvent{
 		Type:     "startup",
 		Title:    "NZBduck started",

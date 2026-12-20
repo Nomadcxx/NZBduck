@@ -19,6 +19,7 @@ import { QueueView } from './components/QueueView';
 import { ServersView } from './components/ServersView';
 import { NotificationsView } from './components/NotificationsView';
 import { SchedulesView } from './components/SchedulesView';
+import { RSSView } from './components/RSSView';
 import {
   APIKeysView,
   GeneralSettingsView,
@@ -29,6 +30,7 @@ import {
   IconAlert,
   IconBell,
   IconClock,
+  IconRSS,
   IconClose,
   IconDisk,
   IconFolder,
@@ -56,6 +58,7 @@ type Tab =
   | 'categories'
   | 'notifications'
   | 'schedules'
+  | 'rss'
   | 'settings'
   | 'keys'
   | 'logs'
@@ -79,6 +82,7 @@ const validTabs: Tab[] = [
   'categories',
   'notifications',
   'schedules',
+  'rss',
   'settings',
   'keys',
   'logs',
@@ -427,6 +431,7 @@ export const App: React.FC = () => {
           <div className="nav-section">System</div>
           {navItem('notifications', 'Notifications', 'Alerts', <IconBell />)}
           {navItem('schedules', 'Schedules', 'Schedule', <IconClock />)}
+          {navItem('rss', 'RSS Feeds', 'RSS', <IconRSS />)}
           {navItem('settings', 'General Settings', 'Settings', <IconSettings />)}
           {navItem('keys', 'API Keys', 'Keys', <IconKey />)}
           {navItem('logs', 'Logs', 'Logs', <IconTerminal />)}
@@ -585,6 +590,7 @@ export const App: React.FC = () => {
           {tab === 'notifications' && (
             <NotificationsView categories={categories} onNotify={notify} />
           )}
+          {tab === 'rss' && <RSSView categories={categories} onNotify={notify} onApplied={refreshCore} />}
           {tab === 'schedules' && (
             <SchedulesView onNotify={notify} onApplied={refreshCore} />
           )}

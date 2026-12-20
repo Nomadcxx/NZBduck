@@ -237,6 +237,7 @@ type config struct {
 	NotifyURL     string               `toml:"notify_url,omitempty"`
 	Notifications []notificationConfig `toml:"notification,omitempty"`
 	Schedules     []scheduleConfig     `toml:"schedule,omitempty"`
+	RSS           []rssConfig          `toml:"rss,omitempty"`
 	Auth          authConfig           `toml:"auth,omitempty"`
 	Servers       []serverConfig       `toml:"server,omitempty"`
 }
@@ -563,6 +564,20 @@ func validateConfig(cfg config) error {
 			return fmt.Errorf("duplicate schedule id %q", s.ID)
 		}
 		seenSched[key] = true
+	}
+	if len(cfg.RSS) > maxFeeds {
+		return fmt.Errorf("at most %d feeds are allowed", maxFeeds)
+	}
+	seenFeed := map[string]bool{}
+	for i, f := range cfg.RSS {
+		if err := validateRSS(i, f); err != nil {
+			return err
+		}
+		key := strings.ToLower(strings.TrimSpace(f.ID))
+		if seenFeed[key] {
+			return fmt.Errorf("duplicate feed id %q", f.ID)
+		}
+		seenFeed[key] = true
 	}
 	for name, p := range cfg.Categories {
 		if !categoryName.MatchString(name) || p.WarnDays < 0 || p.WarnDays > 36500 || p.ExpireDays < 0 || p.ExpireDays > 36500 ||

@@ -131,6 +131,11 @@ var migrations = []string{
 	// of its article IDs, which duplicate detection compares.
 	`ALTER TABLE jobs ADD COLUMN pp INTEGER;
 	ALTER TABLE jobs ADD COLUMN nzb_hash TEXT NOT NULL DEFAULT ''`,
+
+	// RSS items each feed has offered, keyed by a hash of the item's GUID,
+	// and the job a matched item became.
+	`CREATE TABLE rss_seen(feed_id TEXT NOT NULL, guid TEXT NOT NULL, title TEXT NOT NULL,
+		matched INTEGER NOT NULL, job_id INTEGER, seen_at INTEGER NOT NULL, PRIMARY KEY(feed_id, guid))`,
 }
 
 // Each step and its version number commit together. A client of the state
