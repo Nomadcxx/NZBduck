@@ -192,7 +192,8 @@ var errNoJob = errors.New("no eligible job")
 // attempts go first, then priority, then position/age. Jobs that the repeat-failure
 // cap blocks are held on the way. The claim fails if a client changed the
 // job or asked to stop it after the read.
-func next(db *sql.DB, root, stateDir *os.File, cfg config, id int64) (download, *nzb, error) {
+// next claims job id, or with id 0 the first dispatchable job not in skip.
+func next(db *sql.DB, root, stateDir *os.File, cfg config, id int64, skip ...int64) (download, *nzb, error) {
 	j := download{db: db, root: root, state: stateDir, floor: cfg.Floor, digests: map[string][16]byte{}}
 	if id == 0 {
 		if paused, _ := getGlobalPause(db); paused {
@@ -201,12 +202,19 @@ func next(db *sql.DB, root, stateDir *os.File, cfg config, id int64) (download, 
 	}
 	const pick = `SELECT j.id,j.attempt,j.nzb,j.state,j.name,a.forced,j.reason,j.category FROM jobs j JOIN attempts a ON a.id=j.attempt
 		WHERE j.request='' AND `
-	query := pick + `(j.state IN ('waiting','checking','downloading') OR (j.state='held' AND j.hold_until<=unixepoch()))
-		ORDER BY j.state IN ('waiting','held'),j.priority DESC,j.position ASC,j.id ASC LIMIT 1`
 	var args []any
+	passOver := ""
+	if len(skip) > 0 {
+		passOver = " AND j.id NOT IN (?" + strings.Repeat(",?", len(skip)-1) + ")"
+		for _, s := range skip {
+			args = append(args, s)
+		}
+	}
+	query := pick + `(j.state IN ('waiting','checking','downloading') OR (j.state='held' AND j.hold_until<=unixepoch()))` + passOver + `
+		ORDER BY j.state IN ('waiting','held'),j.priority DESC,j.position ASC,j.id ASC LIMIT 1`
 	if id != 0 {
 		query = pick + "j.id=? AND j.password_until IS NULL AND j.state IN ('waiting','held','checking','downloading')"
-		args = append(args, id)
+		args = []any{id}
 	}
 	for {
 		var data []byte
@@ -234,7 +242,7 @@ func next(db *sql.DB, root, stateDir *os.File, cfg config, id int64) (download, 
 			}
 			j.root = wRoot
 		}
-		j.resuming = reason == errSpace.Error()
+		j.resuming = strings.HasPrefix(reason, errSpace.Error())
 		if !forced && (state == "waiting" || state == "held") {
 			until, reason, err := capHoldWith(db, name, cfg.failureCap(), cfg.failureWindowSeconds())
 			if err != nil {
@@ -338,8 +346,12 @@ func (j download) settle(err error, request string) error {
 		if !errors.Is(err, errSpace) {
 			err = errors.Join(errSpace, err)
 		}
-		appendStageLog(j.db, j.attempt, "Space", errSpace.Error())
-		return errors.Join(err, j.transition("waiting", 0, errSpace.Error()))
+		reason := errSpace.Error()
+		if short, ok := errors.AsType[spaceShortage](err); ok {
+			reason = short.Error()
+		}
+		appendStageLog(j.db, j.attempt, "Space", reason)
+		return errors.Join(err, j.transition("waiting", 0, reason))
 	}
 	appendStageLog(j.db, j.attempt, "Hold", err.Error())
 	return errors.Join(err, j.backoff(err.Error()))

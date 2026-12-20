@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"crypto/rand"
 	"database/sql"
 	"errors"
@@ -426,16 +427,23 @@ func diskStatus(db queryer, root, state *os.File, floor, exclude int64) (diskRep
 
 var errSpace = errors.New("waiting for disk space")
 
+// spaceShortage is errSpace with the numbers behind it, for the job's reason.
+type spaceShortage struct{ detail string }
+
+func (s spaceShortage) Error() string        { return errSpace.Error() + ": " + s.detail }
+func (s spaceShortage) Is(target error) bool { return target == errSpace }
+
 func (d diskReport) check(need int64) error {
-	if need < 0 || d.StateAvailable < d.StateHeadroom || d.Available < d.Floor || d.Available-d.Floor < d.Reserved {
+	if need < 0 || d.StateAvailable < d.StateHeadroom {
 		return errSpace
 	}
 	free := d.Available - d.Floor - d.Reserved
 	if d.Shared {
 		free -= d.StateHeadroom
 	}
-	if free < need {
-		return errSpace
+	if d.Available < d.Floor || d.Available-d.Floor < d.Reserved || free < need {
+		return spaceShortage{fmt.Sprintf("it needs %s free on %s beyond the %s safety floor, and %s is free",
+			formatBytesHuman(need), cmp.Or(d.Path, "the download disk"), formatBytesHuman(d.Floor), formatBytesHuman(max(0, free)))}
 	}
 	return nil
 }

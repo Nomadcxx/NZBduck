@@ -286,3 +286,30 @@ func TestWorkerRoot(t *testing.T) {
 		t.Fatalf("disk after recovery %+v", d)
 	}
 }
+
+// A job too big for the space above the floor no longer blocks smaller jobs
+// behind it, and its reason gives the numbers.
+func TestSpaceSkipsToSmallerJob(t *testing.T) {
+	a := newAPIEnv(t, true)
+	rep, _, _, _, err := a.daemon.buildDiskReport()
+	a.must(err)
+	a.must(a.daemon.updateConfig(func(c *config) error {
+		c.Floor = rep.Available - 64<<20
+		return nil
+	}))
+	big := a.sabAddFile(a.apiKey, "Big.Movie.2024.nzb", "movies", "0",
+		`<nzb><file subject="&quot;Big.Movie.2024.mkv&quot; yEnc (1/1)"><segments><segment number="1" bytes="1073741824">big.1@test</segment></segments></file></nzb>`)
+	small := a.sabAddFile(a.apiKey, "Small.Show.S01E01.nzb", "tv", "0", "<nzb>"+a.nntp.post("Small.Show.S01E01.mkv", []byte("small episode"), 13)+"</nzb>")
+	bigID, _ := jobID(big["nzo_ids"].([]any)[0].(string))
+	smallID, _ := jobID(small["nzo_ids"].([]any)[0].(string))
+	a.eventually("the smaller job downloads", func() bool {
+		items, err := a.daemon.listHistory("", "", false, []int64{smallID})
+		return err == nil && len(items) == 1 && items[0].State != "failed"
+	})
+	items, err := a.daemon.listQueue("")
+	a.must(err)
+	if len(items) != 1 || items[0].ID != bigID || items[0].State != "waiting" ||
+		!strings.HasPrefix(items[0].Reason, "waiting for disk space: it needs ") || !strings.Contains(items[0].Reason, "beyond the") {
+		t.Fatalf("big job %+v", items)
+	}
+}

@@ -72,6 +72,10 @@ func serveManaged(ctx context.Context, db *sql.DB, root, state *os.File, cfg con
 	}
 	w.log.Printf("worker started")
 	var admitAfter time.Time
+	// noRoom holds jobs that just failed admission for space, so smaller
+	// ones behind them can start. Once a job runs, or nothing fits, it
+	// empties and the queue order applies again.
+	var noRoom []int64
 	offline := false
 	for ctx.Err() == nil {
 		if w.reload != nil {
@@ -108,9 +112,14 @@ func serveManaged(ctx context.Context, db *sql.DB, root, state *os.File, cfg con
 			w.tracker.setLowSpace(time.Time{})
 		}
 		if !offline && time.Now().After(admitAfter) {
-			j, n, err := next(db, w.root, state, w.cfg, 0)
+			j, n, err := next(db, w.root, state, w.cfg, 0, noRoom...)
 			if err != nil && !errors.Is(err, errNoJob) {
 				return err
+			}
+			if errors.Is(err, errNoJob) && len(noRoom) > 0 {
+				noRoom = nil
+				admitAfter = time.Now().Add(spaceRetry)
+				w.tracker.setLowSpace(admitAfter)
 			}
 			if err == nil {
 				w.hadActiveWork = true
@@ -125,8 +134,9 @@ func serveManaged(ctx context.Context, db *sql.DB, root, state *os.File, cfg con
 					w.postDigestsAttempt, w.postDigests = j.attempt, j.digests
 				}
 				if errors.Is(err, errSpace) {
-					admitAfter = time.Now().Add(spaceRetry)
-					w.tracker.setLowSpace(admitAfter)
+					noRoom = append(noRoom, j.id)
+				} else {
+					noRoom = nil
 				}
 				w.report(j.id, err)
 				w.notifyJobOutcome(j.id)

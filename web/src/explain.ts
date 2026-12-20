@@ -17,8 +17,12 @@ export function explainJob(
       ? `The whole queue is paused until ${formatTimestamp(queue.pause_until)}.`
       : 'The whole queue is paused. Resume it to continue.';
   }
+  // A job too big for the space above the floor says how much it needs.
+  if (item.state === 'waiting' && item.reason?.startsWith('waiting for disk space: ')) {
+    return `Waiting for disk space: ${item.reason.slice('waiting for disk space: '.length)}.`;
+  }
   if (downloadStep && lowSpace) {
-    return 'Waiting for disk space: the download folder is below its safety floor.';
+    return 'Waiting for disk space: nothing queued fits above the download disk\'s safety floor right now.';
   }
   if (item.state === 'verifying' && queue?.paused_pp) {
     return 'Downloaded. Post-processing is paused, so it waits before checking and unpacking.';

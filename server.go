@@ -475,17 +475,23 @@ func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, err
 	}
 
 	// Check queue state for low-space pauses and stalled queues.
-	var waitingSpace, unfinished, activeCount int
-	_ = d.db.QueryRow("SELECT count(*) FROM jobs WHERE state='waiting' AND reason=?", errSpace.Error()).Scan(&waitingSpace)
+	var unfinished, activeCount int
+	var spaceJob int64
+	var spaceReason string
+	_ = d.db.QueryRow("SELECT id, reason FROM jobs WHERE state='waiting' AND reason LIKE ? ORDER BY priority DESC, position, id LIMIT 1", errSpace.Error()+"%").Scan(&spaceJob, &spaceReason)
 	_ = d.db.QueryRow("SELECT count(*) FROM jobs WHERE state NOT IN ('failed','discarded','completed','claimed')").Scan(&unfinished)
 	_ = d.db.QueryRow("SELECT count(*) FROM jobs WHERE state IN ('checking','downloading','repairing','extracting','publishing')").Scan(&activeCount)
-	if waitingSpace > 0 {
-		lowSpace = true
-	}
-	if lowSpace {
+	switch {
+	case lowSpace:
 		warnings = append(warnings, systemWarning{
 			Code: "low_space", Level: "WARNING",
-			Message: "Downloads are paused because the download disk is down to its safety floor. Cleanup keeps running and downloads resume when space frees up.", Time: now,
+			Message: "Downloads are paused because no queued job fits in the free space above the download disk's safety floor. Cleanup keeps running and downloads resume when space frees up.", Time: now,
+		})
+	case spaceJob != 0:
+		// One job is too big for now. Jobs behind it that fit still download.
+		warnings = append(warnings, systemWarning{
+			Code: "low_space", Level: "WARNING", Job: spaceJob,
+			Message: fmt.Sprintf("Job %d is %s. Smaller jobs still download, and it starts once space frees up or the floor is lowered.", spaceJob, spaceReason), Time: now,
 		})
 	}
 

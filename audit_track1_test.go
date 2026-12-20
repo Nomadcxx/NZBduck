@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -218,10 +219,10 @@ func TestAuditReservationMathAndOverflow(t *testing.T) {
 	if err := base.check(50 << 20); err != nil {
 		t.Fatalf("expected exact fit on separate device: %v", err)
 	}
-	if err := base.check((50 << 20) + 1); err != errSpace {
+	if err := base.check((50 << 20) + 1); !errors.Is(err, errSpace) {
 		t.Fatalf("expected errSpace 1 byte over on separate device, got %v", err)
 	}
-	if err := base.check(-1); err != errSpace {
+	if err := base.check(-1); !errors.Is(err, errSpace) {
 		t.Fatalf("expected errSpace on negative need, got %v", err)
 	}
 	shared := base
@@ -229,12 +230,12 @@ func TestAuditReservationMathAndOverflow(t *testing.T) {
 	if err := shared.check(34 << 20); err != nil {
 		t.Fatalf("expected exact fit on shared device: %v", err)
 	}
-	if err := shared.check((34 << 20) + 1); err != errSpace {
+	if err := shared.check((34 << 20) + 1); !errors.Is(err, errSpace) {
 		t.Fatalf("expected errSpace 1 byte over on shared device, got %v", err)
 	}
 	lowState := base
 	lowState.StateAvailable = (16 << 20) - 1
-	if err := lowState.check(0); err != errSpace {
+	if err := lowState.check(0); !errors.Is(err, errSpace) {
 		t.Fatalf("expected errSpace when state below headroom, got %v", err)
 	}
 }
@@ -567,7 +568,6 @@ func TestDaemonListensOnEveryAddress(t *testing.T) {
 		t.Fatalf("listeners %v: %s", err, out.String())
 	}
 }
-
 
 func TestAuditPauseWithdrawnByResumeDoesNotStickHeld(t *testing.T) {
 	a := newAPIEnv(t, false)

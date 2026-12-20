@@ -81,7 +81,7 @@ func TestCapacity(t *testing.T) {
 			if !fired || !errors.Is(err, errSpace) || !errors.Is(err, unix.ENOSPC) {
 				t.Fatalf("out of space: %v", err)
 			}
-			if j := e.job(1); j.State != "waiting" || j.Reserved != 0 || j.Reason != errSpace.Error() {
+			if j := e.job(1); j.State != "waiting" || j.Reserved != 0 || !strings.HasPrefix(j.Reason, errSpace.Error()) {
 				t.Fatalf("job %+v", j)
 			}
 			if d := e.disk(); d.Available != 0 || d.Pending != 0 || d.Unresolved != 0 || len(d.Unknown) != 0 {
@@ -130,7 +130,7 @@ func TestCapacity(t *testing.T) {
 			t.Fatalf("download continued below floor: %v", err)
 		}
 		d := e.disk()
-		if d.Allocated != d.Block || d.Reserved != 0 || len(d.Items) != 1 || d.Items[0].Reason != errSpace.Error() {
+		if d.Allocated != d.Block || d.Reserved != 0 || len(d.Items) != 1 || !strings.HasPrefix(d.Items[0].Reason, errSpace.Error()) {
 			t.Fatalf("interrupted %+v", d)
 		}
 		e.call("discard", "1")
@@ -174,7 +174,7 @@ func TestCapacity(t *testing.T) {
 		fill := competingWriter(t, filepath.Dir(e.root))
 		e.must(fill(1 << 19))
 		stop := e.startWorker()
-		e.eventually("space wait", func() bool { return e.job(2).Reason == errSpace.Error() })
+		e.eventually("space wait", func() bool { return strings.HasPrefix(e.job(2).Reason, errSpace.Error()) })
 		waited := time.Now()
 		e.call("discard", "1")
 		e.within(promptly, "cleanup while paused", func() bool { return e.disk().Allocated == 0 })
@@ -183,7 +183,7 @@ func TestCapacity(t *testing.T) {
 		e.call("priority", "3", "1")
 		// Now the job fits by a few blocks. Require a margin before resuming.
 		e.must(fill((1 << 20) + (48 << 10)))
-		e.within(promptly, "space check for job 3", func() bool { return e.job(3).Reason == errSpace.Error() || e.nntp.bodies.Load() > 3 })
+		e.within(promptly, "space check for job 3", func() bool { return strings.HasPrefix(e.job(3).Reason, errSpace.Error()) || e.nntp.bodies.Load() > 3 })
 		if time.Since(waited) < 200*time.Millisecond || e.nntp.bodies.Load() != 3 {
 			t.Fatal("retried before sufficient space returned")
 		}
