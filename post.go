@@ -314,13 +314,24 @@ var video = regexp.MustCompile(`(?i)\.(mkv|mp4|avi|mov|wmv|flv|webm|m4v|mpg|mpeg
 var subtitle = regexp.MustCompile(`(?i)\.(srt|ass|ssa|vtt|idx|sub|smi|sup)$`)
 var unsafeMedia = regexp.MustCompile(`(?i)\.(iso|img|bin|cue|nrg|mdf|vhd|dmg|exe|com|dll|cmd|bat|scr|ps1|msi|sh|js|lnk|vbs|jar|apk|desktop|appimage)$`)
 var extra = regexp.MustCompile(`(?i)\.(nfo|sfv|md5|jpg|jpeg|png|url|txt)$`)
+var sampleName = regexp.MustCompile(`(?i)(^|[\W_])sample([\W_]|$)`)
 
 func (p *processing) classify(files []payload) ([]payload, error) {
+	// A sample is a video named as one beside a video ten times its size.
+	// Importers skip samples, so counting one as main output blocks the claim.
+	var largest int64
+	for _, f := range files {
+		if video.MatchString(f.name) {
+			largest = max(largest, f.size)
+		}
+	}
 	names := map[string]bool{}
 	var kept []payload
 	mains := 0
 	for _, f := range files {
-		v := video.MatchString(f.name)
+		sample := video.MatchString(f.name) && sampleName.MatchString(f.name) && f.size*10 <= largest
+		v := video.MatchString(f.name) && !sample
+		isExtra := sample || extra.MatchString(f.name)
 		parity := f.parity || strings.HasSuffix(strings.ToLower(f.name), ".par2")
 		archive := archiveName.MatchString(f.name)
 		if unsafeMedia.MatchString(f.name) {
@@ -337,14 +348,14 @@ func (p *processing) classify(files []payload) ([]payload, error) {
 		if parity && !p.policy.KeepParity || archive && !p.policy.KeepArchives {
 			continue
 		}
-		if !parity && !archive && !v && !subtitle.MatchString(f.name) && !*p.policy.KeepExtras && (*p.policy.VideoOnly || extra.MatchString(f.name)) {
+		if !parity && !archive && !v && !subtitle.MatchString(f.name) && !*p.policy.KeepExtras && (*p.policy.VideoOnly || isExtra) {
 			continue
 		}
 		if names[f.name] {
 			return nil, errors.New("duplicate output filename, needs review")
 		}
 		names[f.name] = true
-		f.main = v || !*p.policy.VideoOnly && !subtitle.MatchString(f.name) && !archive && !parity && !extra.MatchString(f.name)
+		f.main = v || !*p.policy.VideoOnly && !subtitle.MatchString(f.name) && !archive && !parity && !isExtra
 		if f.main && f.size > 0 {
 			mains++
 		}

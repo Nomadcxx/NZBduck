@@ -212,6 +212,8 @@ type mockNNTP struct {
 	// drop closes the connection partway through the second file's body.
 	// misplace makes the first file's second part overlap its first.
 	drop, misplace atomic.Bool
+	// flaky drops that many second-file bodies before answering normally.
+	flaky atomic.Int32
 	// hang leaves STAT unanswered until the client drops the connection.
 	statLies atomic.Bool
 	hang     atomic.Bool
@@ -366,7 +368,7 @@ func (m *mockNNTP) handle(conn net.Conn) {
 			for m.stall.Load() {
 				time.Sleep(10 * time.Millisecond)
 			}
-			if m.drop.Load() {
+			if m.drop.Load() || m.flaky.Add(-1) >= 0 {
 				fmt.Fprintf(conn, "222 0 %s\r\n=ybegin %s\r\n", id, header)
 				return
 			}
@@ -679,7 +681,7 @@ func TestInterruptedBody(t *testing.T) {
 			fault := tc.fault(e.nntp)
 			fault.Store(true)
 			start := time.Now()
-			if err := e.try("fetch"); err == nil || !strings.Contains(err.Error(), "file 2: NNTP fetch failed at segment 1") {
+			if err := e.try("fetch"); err == nil || !strings.Contains(err.Error(), "file 2: NNTP fetch failed at segment 1 after 3 tries: ") {
 				t.Fatalf("fetch: %v", err)
 			}
 			if elapsed := time.Since(start); elapsed > promptly {
@@ -703,6 +705,24 @@ func TestInterruptedBody(t *testing.T) {
 				t.Fatal("finished file did not survive")
 			}
 		})
+	}
+}
+
+// TestFlakyBody retries a dropped body on another connection instead of
+// holding the job and refetching what already arrived.
+func TestFlakyBody(t *testing.T) {
+	e := newEnv(t)
+	e.nntp.flaky.Store(2)
+	if e.call("fetch") != "1\n" {
+		t.Fatal("dropped bodies held the job")
+	}
+	if n := e.nntp.fetched("<c@example>"); n != 3 {
+		t.Fatalf("second file fetched %d times, want 3", n)
+	}
+	var log string
+	e.must(e.db().QueryRow("SELECT stage_log FROM attempts WHERE job=1").Scan(&log))
+	if !strings.Contains(log, "segment_retries=2") {
+		t.Fatalf("retries not timed: %s", log)
 	}
 }
 

@@ -106,6 +106,37 @@ func TestDeobfuscate(t *testing.T) {
 	}
 }
 
+// TestSampleVideos keeps a scene sample from blocking the claim: importers
+// skip samples, so a sample counted as main output never moves.
+func TestSampleVideos(t *testing.T) {
+	e := newEnv(t)
+	out := e.bind("movies")
+	movie := []byte(strings.Repeat("feature-", 8))
+	id := e.post("movies", e.nntp.post("Film.2026.mkv", movie, len(movie)), e.nntp.post("Film.2026.sample.mkv", []byte("prev"), 4))
+	e.call("fetch", id)
+	dir := filepath.Join(out, "example")
+	if e.read(filepath.Join(dir, "Film.2026.mkv")) != string(movie) {
+		t.Fatal("feature not published")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "Film.2026.sample.mkv")); !os.IsNotExist(err) {
+		t.Fatalf("sample published: %v", err)
+	}
+	var mains int
+	e.must(e.db().QueryRow("SELECT count(*) FROM manifest WHERE main=1").Scan(&mains))
+	if mains != 1 {
+		t.Fatalf("%d main files, want 1", mains)
+	}
+
+	// A lone video whose title says sample is the feature.
+	e = newEnv(t)
+	out = e.bind("movies")
+	id = e.post("movies", e.nntp.post("The.Sample.2026.mkv", movie, len(movie)))
+	e.call("fetch", id)
+	if e.read(filepath.Join(out, "example", "The.Sample.2026.mkv")) != string(movie) {
+		t.Fatal("lone video named sample was not published")
+	}
+}
+
 func zipFile(t *testing.T, name string, data []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer

@@ -25,6 +25,7 @@ type downloadTiming struct {
 	first                                                                      time.Duration
 	once                                                                       sync.Once
 	slotWait, fileWait                                                         atomic.Int64
+	retries                                                                    atomic.Int64 // segment BODY retries
 	wait, place, create, checkpoint, finish, finishWait                        time.Duration
 	createReserve, createAlloc, createLink                                     time.Duration
 	finishSync, finishRename, finishDirSync, finishStat, finishHash, finishSQL time.Duration
@@ -59,13 +60,13 @@ func (t *downloadTiming) log(j download) {
 		}
 	}
 	appendStageLog(j.db, j.attempt, "Timing", fmt.Sprintf(
-		"download_ms=%d first_payload_ms=%d tls=%s wait_us=%d slot_wait_us=%d file_wait_us=%d place_us=%d create_us=%d create_split_us(reserve/alloc/link)=%d/%d/%d checkpoints=%d checkpoint_us=%d finish_us=%d finish_wait_us=%d finish_split_us(sync/rename/dirsync/stat/sql)=%d/%d/%d/%d/%d finish_hash_us=%d parity_check_us=%d parity_skipped=%d ram=%t%s",
+		"download_ms=%d first_payload_ms=%d tls=%s wait_us=%d slot_wait_us=%d file_wait_us=%d place_us=%d create_us=%d create_split_us(reserve/alloc/link)=%d/%d/%d checkpoints=%d checkpoint_us=%d finish_us=%d finish_wait_us=%d finish_split_us(sync/rename/dirsync/stat/sql)=%d/%d/%d/%d/%d finish_hash_us=%d parity_check_us=%d parity_skipped=%d segment_retries=%d ram=%t%s",
 		time.Since(t.start).Milliseconds(), t.first.Milliseconds(), ramp,
 		t.wait.Microseconds(), time.Duration(t.slotWait.Load()).Microseconds(), time.Duration(t.fileWait.Load()).Microseconds(),
 		t.place.Microseconds(), t.create.Microseconds(),
 		t.createReserve.Microseconds(), t.createAlloc.Microseconds(), t.createLink.Microseconds(),
 		t.checkpoints, t.checkpoint.Microseconds(), t.finish.Microseconds(), t.finishWait.Microseconds(),
 		t.finishSync.Microseconds(), t.finishRename.Microseconds(), t.finishDirSync.Microseconds(), t.finishStat.Microseconds(), t.finishSQL.Microseconds(),
-		t.finishHash.Microseconds(), t.parityCheck.Microseconds(), t.paritySkipped, t.ram,
+		t.finishHash.Microseconds(), t.parityCheck.Microseconds(), t.paritySkipped, t.retries.Load(), t.ram,
 		perFile.String()))
 }

@@ -672,6 +672,11 @@ func (m missingArticle) Error() string {
 	return fmt.Sprintf("article unavailable at segment %d, repair coverage unknown", m.Number)
 }
 
+// fetchTries bounds BODY attempts for one segment. A dropped connection or
+// unanswered provider usually clears on another connection, so only an
+// error that outlasts every try holds the job.
+const fetchTries = 3
+
 // article fetches and checks one segment. Errors name what holds the job.
 func article(ctx context.Context, c *nntppool.Client, s segment, timing *downloadTiming, space []byte) (nntppool.YEncMeta, []byte, error) {
 	buf := &articleBuffer{Buffer: *bytes.NewBuffer(space), timing: timing}
@@ -680,32 +685,45 @@ func article(ctx context.Context, c *nntppool.Client, s segment, timing *downloa
 	}
 	var body *nntppool.ArticleBody
 	var err error
-	part, cancel := context.WithTimeout(ctx, segmentTimeout)
-	defer cancel()
-	for attempt := range 2 {
-		if attempt > 0 {
+	for try := range fetchTries {
+		if try > 0 {
 			buf.Reset()
-			t := time.NewTimer(time.Duration(attempt) * 200 * time.Millisecond)
+			if timing != nil {
+				timing.retries.Add(1)
+			}
+			t := time.NewTimer(time.Duration(try) * 200 * time.Millisecond)
 			select {
 			case <-t.C:
-			case <-part.Done():
+			case <-ctx.Done():
 				t.Stop()
-				return nntppool.YEncMeta{}, nil, providerError(fmt.Sprintf("NNTP fetch failed at segment %d", s.Number), err)
+				return nntppool.YEncMeta{}, nil, ctx.Err()
 			}
 		}
+		part, cancel := context.WithTimeout(ctx, segmentTimeout)
 		body, err = c.Fetch(part, nntppool.Req{MessageID: s.ID, Writer: buf})
-		if err == nil || !errors.Is(err, nntppool.ErrMaxConnections) {
+		cancel()
+		if err == nil || ctx.Err() != nil || errors.Is(err, nntppool.ErrCRCMismatch) || errors.Is(err, nntppool.ErrArticleNotFound) {
+			break
+		}
+		if !errors.Is(err, nntppool.ErrMaxConnections) && providerRefusal(err) != nil {
 			break
 		}
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return nntppool.YEncMeta{}, nil, ctx.Err()
+		}
 		if errors.Is(err, nntppool.ErrCRCMismatch) {
 			return nntppool.YEncMeta{}, nil, errors.New("article CRC mismatch")
 		}
 		if errors.Is(err, nntppool.ErrArticleNotFound) {
 			return nntppool.YEncMeta{}, nil, missingArticle{s}
 		}
-		return nntppool.YEncMeta{}, nil, providerError(fmt.Sprintf("NNTP fetch failed at segment %d", s.Number), err)
+		cause := err.Error()
+		if errors.Is(err, context.DeadlineExceeded) {
+			cause = fmt.Sprintf("no reply within %v", segmentTimeout)
+		}
+		return nntppool.YEncMeta{}, nil, providerError(fmt.Sprintf("NNTP fetch failed at segment %d after %d tries: %s", s.Number, fetchTries, cause), err)
 	}
 	m := body.YEnc
 	if body.Encoding != nntppool.EncodingYEnc || !body.CRCValid || m.FileSize <= 0 || m.PartSize != int64(buf.Len()) ||
