@@ -271,6 +271,9 @@ export interface SettingsView {
   nzb_retention_days: number;
   watch_dir: string;
   watch_category: string;
+  watch_interval_seconds: number;
+  watch_last_scan?: number;
+  watch_rejected?: Array<{ name: string; reason: string }> | null;
   allow_private_urls: string[] | null;
   auth_username: string;
   duplicate_mode: 'off' | 'ignore' | 'pause' | 'fail';

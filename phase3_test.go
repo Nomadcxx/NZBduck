@@ -580,7 +580,7 @@ func TestWatchFolder(t *testing.T) {
 		return nil
 	}))
 	_, cfg := a.daemon.snapshot()
-	rejected := map[string]int64{}
+	rejected := watchRejects{}
 	a.must(scanWatchDir(a.daemon.db, a.daemon.stateDir, cfg, nil, rejected))
 
 	// Valid NZBs are committed and consumed.

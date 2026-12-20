@@ -138,6 +138,8 @@ type runtimeTracker struct {
 	rootOffline       bool
 	rootOfflineReason string
 	watchError        string
+	watchScan         int64
+	watchRejected     []watchRejectView
 	postJob           int64
 	cleanupRequested  bool
 	onNotify          func(notifyEvent)
@@ -298,12 +300,15 @@ func (r *runtimeTracker) setRootOffline(err error) {
 	}
 }
 
-func (r *runtimeTracker) setWatchError(err error) {
+// setWatchScan records a watch folder scan: when, the files it refused, and
+// any error reading the folder.
+func (r *runtimeTracker) setWatchScan(at time.Time, rejected []watchRejectView, err error) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.watchScan, r.watchRejected = at.Unix(), rejected
 	if err == nil {
 		r.watchError = ""
 	} else {
@@ -345,6 +350,8 @@ type runtimeSnapshot struct {
 	RootOffline       bool
 	RootOfflineReason string
 	WatchError        string
+	WatchScan         int64
+	WatchRejected     []watchRejectView
 	PostJob           int64
 }
 
@@ -390,6 +397,8 @@ func (r *runtimeTracker) snapshot() runtimeSnapshot {
 		RootOffline:       r.rootOffline,
 		RootOfflineReason: r.rootOfflineReason,
 		WatchError:        r.watchError,
+		WatchScan:         r.watchScan,
+		WatchRejected:     r.watchRejected,
 		PostJob:           r.postJob,
 	}
 }

@@ -168,6 +168,7 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
             nzb_retention_days: data.nzb_retention_days,
             watch_dir: data.watch_dir.trim(),
             watch_category: data.watch_category.trim(),
+            watch_interval_seconds: data.watch_interval_seconds,
             allow_private_urls: allowPriv
               .split(/[\n,]/)
               .map((v) => v.trim())
@@ -440,20 +441,49 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
                   onChange={(e) => setData({ ...data, watch_dir: e.target.value })}
                 />
                 <span id="set-watch-help" className="field-help">
-                  Removes <span className="mono">.nzb</span> files only after SQLite commit. Must not overlap bound roots.
+                  Takes <span className="mono">.nzb</span>, <span className="mono">.nzb.gz</span> and a{' '}
+                  <span className="mono">.zip</span> holding one NZB, and removes each only after it is queued. Must not overlap
+                  bound roots.
                 </span>
               </div>
-              <div className="field">
-                <label htmlFor="set-watchcat">Watch default category</label>
-                <input
-                  id="set-watchcat"
-                  type="text"
-                  placeholder="default"
-                  value={data.watch_category}
-                  onChange={(e) => setData({ ...data, watch_category: e.target.value })}
-                />
+              <div className="grid-2">
+                <div className="field">
+                  <label htmlFor="set-watchcat">Watch default category</label>
+                  <input
+                    id="set-watchcat"
+                    type="text"
+                    placeholder="default"
+                    value={data.watch_category}
+                    onChange={(e) => setData({ ...data, watch_category: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="set-watchint">Scan every (seconds)</label>
+                  <input
+                    id="set-watchint"
+                    type="number"
+                    min={5}
+                    max={3600}
+                    value={data.watch_interval_seconds}
+                    onChange={(e) => setData({ ...data, watch_interval_seconds: parseInt(e.target.value, 10) || 10 })}
+                  />
+                </div>
               </div>
             </div>
+            {data.watch_dir && (
+              <div className="field-help" role="status">
+                {data.watch_last_scan ? `Last scanned ${formatTimestamp(data.watch_last_scan)}.` : 'Not scanned yet.'}
+                {(data.watch_rejected || []).length > 0 && (
+                  <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+                    {(data.watch_rejected || []).map((r) => (
+                      <li key={r.name} style={{ overflowWrap: 'anywhere' }}>
+                        <span className="mono">{r.name}</span> was left in place: {r.reason}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
 
             <div className="grid-3">
               <div className="field">

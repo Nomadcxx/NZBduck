@@ -1323,6 +1323,7 @@ func (d *daemon) handleAPICategoryDelete(w http.ResponseWriter, r *http.Request)
 
 func (d *daemon) handleAPISettingsGet(w http.ResponseWriter, r *http.Request) {
 	root, cfg := d.snapshot()
+	snap := d.tracker.snapshot()
 	dlRoot := ""
 	if root != nil {
 		dlRoot = root.Name()
@@ -1342,6 +1343,9 @@ func (d *daemon) handleAPISettingsGet(w http.ResponseWriter, r *http.Request) {
 		"nzb_retention_days":         cfg.nzbRetentionDays(),
 		"watch_dir":                  cfg.WatchDir,
 		"watch_category":             cfg.WatchCategory,
+		"watch_interval_seconds":     int(cfg.watchInterval() / time.Second),
+		"watch_last_scan":            snap.WatchScan,
+		"watch_rejected":             snap.WatchRejected,
 		"allow_private_urls":         cfg.AllowPrivateURLs,
 		"auth_username":              cfg.Auth.Username,
 		"duplicate_mode":             cfg.duplicateMode(),
@@ -1368,6 +1372,7 @@ func (d *daemon) handleAPISettingsPut(w http.ResponseWriter, r *http.Request) {
 		NZBRetentionDays   *int      `json:"nzb_retention_days"`
 		WatchDir           *string   `json:"watch_dir"`
 		WatchCategory      *string   `json:"watch_category"`
+		WatchInterval      *int      `json:"watch_interval_seconds"`
 		AllowPrivateURLs   *[]string `json:"allow_private_urls"`
 		NewPassword        string    `json:"new_password"`
 		CurrentPassword    string    `json:"current_password"`
@@ -1458,6 +1463,12 @@ func (d *daemon) handleAPISettingsPut(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			c.WatchDir = wd
+		}
+		if req.WatchInterval != nil {
+			c.WatchIntervalSeconds = *req.WatchInterval
+			if c.WatchIntervalSeconds == 10 {
+				c.WatchIntervalSeconds = 0
+			}
 		}
 		if req.WatchCategory != nil {
 			c.WatchCategory = strings.TrimSpace(*req.WatchCategory)

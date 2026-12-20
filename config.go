@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/pbkdf2"
 	"crypto/rand"
@@ -225,13 +226,15 @@ type config struct {
 	HistoryRetentionDays  int `toml:"history_retention_days,omitempty"`
 	HistoryRetentionCount int `toml:"history_retention_count,omitempty"`
 	// RAMCacheBytes caps tmpfs staging for archived downloads. Nil auto-sizes; 0 disables.
-	RAMCacheBytes      *int64   `toml:"ram_cache_bytes,omitempty"`
-	FailureCap         *int     `toml:"failure_cap,omitempty"`
-	FailureWindowHours *int     `toml:"failure_window_hours,omitempty"`
-	NZBRetentionDays   *int     `toml:"nzb_retention_days,omitempty"`
-	WatchDir           string   `toml:"watch_dir,omitempty"`
-	WatchCategory      string   `toml:"watch_category,omitempty"`
-	AllowPrivateURLs   []string `toml:"allow_private_urls,omitempty"`
+	RAMCacheBytes      *int64 `toml:"ram_cache_bytes,omitempty"`
+	FailureCap         *int   `toml:"failure_cap,omitempty"`
+	FailureWindowHours *int   `toml:"failure_window_hours,omitempty"`
+	NZBRetentionDays   *int   `toml:"nzb_retention_days,omitempty"`
+	WatchDir           string `toml:"watch_dir,omitempty"`
+	WatchCategory      string `toml:"watch_category,omitempty"`
+	// WatchIntervalSeconds spaces watch folder scans: 5 to 3600, 0 means 10.
+	WatchIntervalSeconds int      `toml:"watch_interval_seconds,omitempty"`
+	AllowPrivateURLs     []string `toml:"allow_private_urls,omitempty"`
 	// NotifyURL receives each lasting warning as a plain-text POST. It may
 	// carry a token, so the API never returns it.
 	NotifyURL     string               `toml:"notify_url,omitempty"`
@@ -240,6 +243,10 @@ type config struct {
 	RSS           []rssConfig          `toml:"rss,omitempty"`
 	Auth          authConfig           `toml:"auth,omitempty"`
 	Servers       []serverConfig       `toml:"server,omitempty"`
+}
+
+func (cfg config) watchInterval() time.Duration {
+	return time.Duration(cmp.Or(cfg.WatchIntervalSeconds, 10)) * time.Second
 }
 
 func (cfg config) rateLimitPercent() int {
@@ -564,6 +571,9 @@ func validateConfig(cfg config) error {
 			return fmt.Errorf("duplicate schedule id %q", s.ID)
 		}
 		seenSched[key] = true
+	}
+	if cfg.WatchIntervalSeconds != 0 && (cfg.WatchIntervalSeconds < 5 || cfg.WatchIntervalSeconds > 3600) {
+		return errors.New("watch_interval_seconds must be 5-3600")
 	}
 	if len(cfg.RSS) > maxFeeds {
 		return fmt.Errorf("at most %d feeds are allowed", maxFeeds)

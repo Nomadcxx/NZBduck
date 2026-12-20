@@ -125,7 +125,7 @@ func TestAuditWatchFolderQuarantineIdentityAndOverlap(t *testing.T) {
 	} {
 		_, cfg := a.daemon.snapshot()
 		cfg.WatchDir = bad
-		if err := scanWatchDir(a.daemon.db, a.daemon.stateDir, cfg, nil, map[string]int64{}); err == nil {
+		if err := scanWatchDir(a.daemon.db, a.daemon.stateDir, cfg, nil, watchRejects{}); err == nil {
 			t.Fatalf("scanWatchDir unexpectedly accepted overlapping watch_dir %s", bad)
 		}
 	}
@@ -151,7 +151,7 @@ func TestAuditWatchFolderQuarantineIdentityAndOverlap(t *testing.T) {
 
 	_, cfg := a.daemon.snapshot()
 	cfg.WatchDir = watchDir
-	rejected := map[string]int64{}
+	rejected := watchRejects{}
 	a.must(scanWatchDir(a.daemon.db, a.daemon.stateDir, cfg, nil, rejected))
 
 	// Quarantine collision file was NOT overwritten; original kept intact because RENAME_NOREPLACE refused.

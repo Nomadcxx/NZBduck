@@ -36,7 +36,8 @@ type worker struct {
 	tracker            *runtimeTracker
 	reload             func() (*os.File, config)
 	wake               <-chan struct{}
-	watchRejected      map[string]int64
+	watchRejected      watchRejects
+	watched            time.Time
 	postDigestsAttempt int64
 	postDigests        map[string][16]byte
 	hadActiveWork      bool
@@ -56,7 +57,7 @@ func serveManaged(ctx context.Context, db *sql.DB, root, state *os.File, cfg con
 		ctx: ctx, state: state, db: db, root: root, cfg: cfg,
 		log: log.New(out, "", log.LstdFlags), tidied: time.Now(),
 		tracker: tracker, reload: reload, wake: wake,
-		watchRejected:    map[string]int64{},
+		watchRejected:    watchRejects{},
 		notifiedPassword: map[int64]bool{},
 	}
 	defer func() {
@@ -400,12 +401,10 @@ func (w *worker) tidy(active int64) error {
 			}
 		}
 	}
-	if w.cfg.WatchDir != "" {
-		if err := scanWatchDirNotify(w.db, w.state, w.cfg, w.log, w.watchRejected, w.notifyJobAdded); err != nil {
-			w.tracker.setWatchError(err)
-		} else {
-			w.tracker.setWatchError(nil)
-		}
+	if w.cfg.WatchDir != "" && time.Since(w.watched) >= w.cfg.watchInterval() {
+		w.watched = time.Now()
+		err := scanWatchDirNotify(w.db, w.state, w.cfg, w.log, w.watchRejected, w.notifyJobAdded)
+		w.tracker.setWatchScan(w.watched, w.watchRejected.list(), err)
 	}
 	if time.Since(w.tidied) >= tidyEvery || w.tracker.takeCleanupRequested() {
 		if err := reconcile(w.db, w.root, w.cfg, w.post); err != nil {
