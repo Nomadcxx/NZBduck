@@ -29,6 +29,7 @@ import {
 import { BrandIcon } from './Brand';
 import { ConfirmDialog, ErrorSummary, FormFieldError, Modal } from './Modal';
 import { QueueInspector } from './QueueInspector';
+import { explainJob } from '../explain';
 import { Sparkline } from './Sparkline';
 
 interface Props {
@@ -431,6 +432,17 @@ export const QueueView: React.FC<Props> = ({
   const totalEta = speed > 0 && totalRemaining > 0 ? Math.round(totalRemaining / speed) : 0;
   const warnCount = (disk?.warnings || []).length;
   const boundCount = categories.filter((c) => c.bound).length;
+
+  const lowSpace = Boolean(disk?.low_space_paused);
+  // Jobs that download before each waiting job, in dispatch order.
+  const aheadOf = new Map<number, number>();
+  {
+    let ahead = 0;
+    for (const it of items) {
+      if (it.state === 'waiting') aheadOf.set(it.id, ahead);
+      if (['waiting', 'checking', 'downloading'].includes(it.state)) ahead++;
+    }
+  }
 
   const downloadingItem =
     items.find((i) => i.id === queue?.active_job && stateKind(i.state) === 'downloading') ||
@@ -863,12 +875,15 @@ export const QueueView: React.FC<Props> = ({
                     {pct < 100 && <div className="m3-prog-track" />}
                   </div>
 
-                  {item.reason && !item.password_until && (
-                    <div className="field-help" style={{ color: 'var(--status-warning-fg)', display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <IconAlert size={14} />
-                      <span>{item.reason}</span>
-                    </div>
-                  )}
+                  <div className="queue-row-why">
+                    <span>{explainJob(item, queue, lowSpace, { ahead: aheadOf.get(item.id) })}</span>
+                    {item.reason && !item.password_until && (
+                      <span className="queue-row-reason">
+                        <IconAlert size={14} />
+                        <span>{item.reason}</span>
+                      </span>
+                    )}
+                  </div>
                   {item.cleanup && (
                     <div className="field-help" style={{ color: 'var(--status-danger-fg)', display: 'flex', alignItems: 'center', gap: 6 }}>
                       <IconAlert size={14} />
@@ -1211,7 +1226,7 @@ export const QueueView: React.FC<Props> = ({
       <QueueInspector
         item={(queue?.items || []).find((i) => i.id === inspectId) || null}
         queue={queue}
-        lowSpace={Boolean(disk?.low_space_paused)}
+        lowSpace={lowSpace}
         onClose={() => setInspectId(null)}
         onNotify={onNotify}
         onRefresh={onRefresh}

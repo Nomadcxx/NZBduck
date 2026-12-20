@@ -577,7 +577,7 @@ export const App: React.FC = () => {
               onNotify={notify}
             />
           )}
-          {tab === 'disk' && <DiskView disk={disk} categories={categories} onNotify={notify} />}
+          {tab === 'disk' && <DiskView disk={disk} categories={categories} onRefresh={refreshCore} onNotify={notify} />}
           {tab === 'servers' && <ServersView onNotify={notify} />}
           {tab === 'categories' && (
             <CategoriesView categories={categories} onRefresh={refreshCore} onNotify={notify} />

@@ -159,10 +159,10 @@ func TestHealthAbort(t *testing.T) {
 	}{
 		// Parts 1 to 3 cover slices 0-1, 1-2 and 3-4. The short last part
 		// gives the part size. The volume holds at most three slices.
-		{"partial", release{lost: []int{1, 2, 3}}, "PAR2 repair impossible: 5 damaged slices, at most 3 recovery slices"},
-		{"whole file", release{lost: []int{1, 2, 3, 4}}, "PAR2 repair impossible: 6 damaged slices, at most 3 recovery slices"},
+		{"partial", release{lost: []int{1, 2, 3}}, "PAR2 repair impossible: 5 damaged blocks, but the release has at most 3 recovery blocks"},
+		{"whole file", release{lost: []int{1, 2, 3, 4}}, "PAR2 repair impossible: 6 damaged blocks, but the release has at most 3 recovery blocks"},
 		// Another set's files and volumes cannot repair this one.
-		{"second set", release{lost: []int{1, 2, 3}, second: true}, "PAR2 repair impossible: 5 damaged slices, at most 3 recovery slices"},
+		{"second set", release{lost: []int{1, 2, 3}, second: true}, "PAR2 repair impossible: 5 damaged blocks, but the release has at most 3 recovery blocks"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := healthEnv(t, tc.r)
@@ -196,18 +196,18 @@ func TestHealthHolds(t *testing.T) {
 		reason string
 	}{
 		// Parts 1 and 2 share slice 1, so three slices need repair.
-		{"repairable", release{lost: []int{1, 2}}, "PAR2 may repair 3 damaged slices with up to 3 recovery slices"},
+		{"repairable", release{lost: []int{1, 2}}, "PAR2 may repair 3 damaged blocks with up to 3 recovery blocks"},
 		// A damaged volume may still hold usable recovery slices.
-		{"damaged volume", release{lost: []int{1, 2}, volume: true}, "PAR2 may repair 3 damaged slices with up to 3 recovery slices"},
+		{"damaged volume", release{lost: []int{1, 2}, volume: true}, "PAR2 may repair 3 damaged blocks with up to 3 recovery blocks"},
 		// A file without a name might be a volume with two slices.
-		{"unnamed file", release{lost: []int{1, 2, 3}, unnamed: 2 * (8 + 68)}, "PAR2 may repair 5 damaged slices with up to 5 recovery slices"},
+		{"unnamed file", release{lost: []int{1, 2, 3}, unnamed: 2 * (8 + 68)}, "PAR2 may repair 5 damaged blocks with up to 5 recovery blocks"},
 		// Recovery slices may ride in the index or in a file of any name.
-		{"index slices", release{lost: []int{1, 2, 3}, recover: 2}, "PAR2 may repair 5 damaged slices with up to 5 recovery slices"},
-		{"unparsed par2", release{lost: []int{1, 2, 3}, extra: true}, "PAR2 may repair 5 damaged slices with up to 5 recovery slices"},
+		{"index slices", release{lost: []int{1, 2, 3}, recover: 2}, "PAR2 may repair 5 damaged blocks with up to 5 recovery blocks"},
+		{"unparsed par2", release{lost: []int{1, 2, 3}, extra: true}, "PAR2 may repair 5 damaged blocks with up to 5 recovery blocks"},
 		// Even damaged, it might be a volume with intact slices.
 		{"damaged par2", release{lost: []int{1, 2, 3}, extra: true, loseExtra: true}, unknown},
 		// A volume's name may claim more slices than its bytes show.
-		{"claimed slices", release{lost: []int{1, 2, 3}, claim: 5}, "PAR2 may repair 5 damaged slices with up to 5 recovery slices"},
+		{"claimed slices", release{lost: []int{1, 2, 3}, claim: 5}, "PAR2 may repair 5 damaged blocks with up to 5 recovery blocks"},
 		// Part 2 does not start where equal parts would put it.
 		{"irregular parts", release{lost: []int{1}, parts: []int{10, 14, 12, 10}}, unknown},
 		// Equal 12-byte parts would need four parts, not three.
@@ -291,7 +291,7 @@ func TestMixedReplay(t *testing.T) {
 			t.Fatalf("after %s: %d failures, queue length %d", point, len(h), len(e.list("queue")))
 		}
 		for _, j := range h {
-			if good[j.ID] || j.Cleanup != "" || j.Reserved != 0 || j.Reason != "PAR2 repair impossible: 6 damaged slices, at most 3 recovery slices" {
+			if good[j.ID] || j.Cleanup != "" || j.Reserved != 0 || j.Reason != "PAR2 repair impossible: 6 damaged blocks, but the release has at most 3 recovery blocks" {
 				t.Fatalf("history %+v", j)
 			}
 		}
@@ -350,10 +350,10 @@ func TestSeqVolumeHealth(t *testing.T) {
 		wantFail bool
 		wantMsg  string
 	}{
-		{"unrecoverable vol-01 index", 1, []int{1, 2, 3}, false, true, "PAR2 repair impossible: 5 damaged slices, at most 3 recovery slices"},
-		{"unrecoverable vol-02 index", 2, []int{1, 2, 3}, false, true, "PAR2 repair impossible: 5 damaged slices, at most 3 recovery slices"},
-		{"missing only in vol-02 recovery", 1, nil, true, false, "PAR2 may repair 0 damaged slices with up to 3 recovery slices"},
-		{"repairable payload with vol-NN", 2, []int{1, 2}, true, false, "PAR2 may repair 3 damaged slices with up to 3 recovery slices"},
+		{"unrecoverable vol-01 index", 1, []int{1, 2, 3}, false, true, "PAR2 repair impossible: 5 damaged blocks, but the release has at most 3 recovery blocks"},
+		{"unrecoverable vol-02 index", 2, []int{1, 2, 3}, false, true, "PAR2 repair impossible: 5 damaged blocks, but the release has at most 3 recovery blocks"},
+		{"missing only in vol-02 recovery", 1, nil, true, false, "PAR2 may repair 0 damaged blocks with up to 3 recovery blocks"},
+		{"repairable payload with vol-NN", 2, []int{1, 2}, true, false, "PAR2 may repair 3 damaged blocks with up to 3 recovery blocks"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)

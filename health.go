@@ -283,7 +283,7 @@ func health(ctx context.Context, c *nntppool.Client, n *nzb, missing map[string]
 				break
 			}
 			if d += lost; d > r {
-				return failure{fmt.Sprintf("PAR2 repair impossible: %d damaged slices, at most %d recovery slices", d, r)}
+				return failure{fmt.Sprintf("PAR2 repair impossible: %d damaged blocks, but the release has at most %d recovery blocks", d, r)}
 			}
 		}
 		if !known {
@@ -312,7 +312,7 @@ func health(ctx context.Context, c *nntppool.Client, n *nzb, missing map[string]
 type repairCandidate struct{ damage, recovery int64 }
 
 func (r repairCandidate) Error() string {
-	return fmt.Sprintf("article unavailable, PAR2 may repair %d damaged slices with up to %d recovery slices", r.damage, r.recovery)
+	return fmt.Sprintf("article unavailable, PAR2 may repair %d damaged blocks with up to %d recovery blocks", r.damage, r.recovery)
 }
 
 // volume splits a recovery volume's name into its set's base name and the

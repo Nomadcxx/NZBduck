@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -140,7 +141,7 @@ func (d *daemon) alertWarnings(ctx context.Context, a *alerter, now time.Time, l
 	}
 	seen := map[string]bool{}
 	for _, w := range warnings {
-		key := fmt.Sprintf("%s %d %s", w.Code, w.Job, digits.ReplaceAllString(w.Message, "#"))
+		key := w.Key
 		seen[key] = true
 		s := a.active[key]
 		if s == nil {
@@ -179,7 +180,7 @@ func (d *daemon) alertWarnings(ctx context.Context, a *alerter, now time.Time, l
 			}
 			ev := notifyEvent{
 				Type:        "warning",
-				Title:       "NZBduck " + strings.ToLower(w.Level),
+				Title:       "NZBduck: " + cmp.Or(w.Title, strings.ToLower(w.Level)),
 				Message:     w.Message,
 				Severity:    sev,
 				Timestamp:   now,

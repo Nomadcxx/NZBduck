@@ -267,7 +267,7 @@ func TestPostWorker(t *testing.T) {
 
 func TestArchivePolicy(t *testing.T) {
 	for _, test := range []struct{ name, member, reason string }{
-		{"escape", "../../bad.txt", "unsafe archive path"}, {"absolute", "/etc/file", "unsafe archive path"}, {"disc", "Film.iso", "disc image"}, {"executable", "unexpected.EXE", "executable"}, {"empty", "readme.txt", "no video"}, {"deep", "nested", "nested archive limit"}, {"broken", "broken", "archive listing failed"},
+		{"escape", "../../bad.txt", "unsafe archive path"}, {"absolute", "/etc/file", "unsafe archive path"}, {"disc", "Film.iso", "disc image"}, {"executable", "unexpected.EXE", "executable"}, {"empty", "readme.txt", "No video file was left"}, {"deep", "nested", "nested archive limit"}, {"broken", "broken", "archive listing failed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			e := newEnv(t)

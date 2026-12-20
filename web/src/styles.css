@@ -1680,6 +1680,37 @@ input.inline-pw-input {
   margin-top: 3px;
 }
 
+.warning-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.queue-row-why {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.queue-row-reason {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--status-warning-fg);
+}
+
+.queue-row-reason svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
 .queue-row-foot {
   display: flex;
   align-items: center;

@@ -3,13 +3,13 @@ import {
   apiFetch,
   formatBytes,
   formatTimestamp,
-  JobFile,
   JobFilesResponse,
   PP_LABELS,
   QueueItem,
   QueueResponse,
   StageEntry,
 } from '../api';
+import { explainJob } from '../explain';
 import { IconAlert, IconInfo } from '../icons';
 import { Modal } from './Modal';
 
@@ -20,45 +20,6 @@ interface Props {
   onClose: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
   onRefresh: () => void;
-}
-
-// explain says in plain words what the job is doing now and why.
-function explain(item: QueueItem, queue: QueueResponse | null, lowSpace: boolean, files: JobFile[]): string {
-  const finished = files.filter((f) => f.status === 'finished').length;
-  const downloadStep = ['waiting', 'checking', 'downloading'].includes(item.state);
-  if (downloadStep && queue?.paused) {
-    return queue.pause_until
-      ? `The whole queue is paused until ${formatTimestamp(queue.pause_until)}.`
-      : 'The whole queue is paused. Resume it to continue.';
-  }
-  if (downloadStep && lowSpace) {
-    return 'Waiting for disk space: the download folder is below its safety floor.';
-  }
-  if (item.state === 'verifying' && queue?.paused_pp) {
-    return 'Downloaded. Post-processing is paused, so it waits before checking and unpacking.';
-  }
-  switch (item.state) {
-    case 'waiting':
-      return 'Waiting for its turn in the queue.';
-    case 'checking':
-      return 'Checking that the articles are still on your server before downloading.';
-    case 'downloading':
-      return `Downloading: ${finished} of ${files.length} files finished.`;
-    case 'held':
-      if (item.password_until) return 'Waiting for the archive password.';
-      if (item.hold_until) return `On hold until ${formatTimestamp(item.hold_until)}, then it retries by itself.`;
-      return 'Paused until you resume it.';
-    case 'verifying':
-      return 'Checking the downloaded files against their PAR2 recovery data.';
-    case 'repairing':
-      return 'Rebuilding damaged or missing pieces from the PAR2 recovery data.';
-    case 'extracting':
-      return 'Unpacking the archives.';
-    case 'publishing':
-      return 'Moving the finished files into the category folder.';
-    default:
-      return item.sab_status;
-  }
 }
 
 export const QueueInspector: React.FC<Props> = ({ item, queue, lowSpace, onClose, onNotify, onRefresh }) => {
@@ -123,7 +84,7 @@ export const QueueInspector: React.FC<Props> = ({ item, queue, lowSpace, onClose
       <div className="alert alert-info" role="status">
         <IconInfo />
         <div>
-          <strong>{explain(item, queue, lowSpace, files)}</strong>
+          <strong>{explainJob(item, queue, lowSpace, { files })}</strong>
           {item.reason && <div style={{ marginTop: 4 }}>Why: {item.reason}</div>}
           {lastStep && (
             <div className="field-help" style={{ marginTop: 4 }}>

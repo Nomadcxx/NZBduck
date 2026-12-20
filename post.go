@@ -388,9 +388,9 @@ func (p *processing) classify(files []payload) ([]payload, error) {
 	}
 	if mains == 0 {
 		if *p.policy.VideoOnly {
-			return nil, failure{"category requires video, no video survived"}
+			return nil, failure{"No video file was left after unpacking, and this category only accepts video."}
 		}
-		return nil, failure{"no payload survived"}
+		return nil, failure{"Nothing usable was left after unpacking and filtering."}
 	}
 	return kept, nil
 }
@@ -423,7 +423,7 @@ func (p *processing) run() error {
 				!*p.policy.KeepExtras && (*p.policy.VideoOnly || extra.MatchString(f.name)) {
 				continue
 			}
-			return failure{"unverified partial not covered by PAR2"}
+			return failure{"Some files are incomplete and no PAR2 recovery data covers them, so they cannot be repaired."}
 		}
 		unpackInputs = append(unpackInputs, f)
 		if !archiveName.MatchString(f.name) && !f.parity && !strings.HasSuffix(strings.ToLower(f.name), ".par2") {

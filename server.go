@@ -28,9 +28,12 @@ const sabVersion = "4.5.0"
 type systemWarning struct {
 	Code    string `json:"code"`
 	Level   string `json:"level"`
+	Title   string `json:"title"`
 	Message string `json:"message"`
 	Time    int64  `json:"time"`
 	Job     int64  `json:"job,omitempty"`
+	// Key stays the same while the warning does; dismissals use it.
+	Key string `json:"key"`
 }
 
 type daemon struct {
@@ -396,8 +399,9 @@ func (d *daemon) handleWeb(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, "NZBduck API server running\n")
 }
 
-// buildDiskReport collects the exact disk accounting and active operational
-// warnings shared across the native API, Web UI, SAB warnings and Prometheus.
+// buildDiskReport collects the exact disk accounting and the active,
+// undismissed operational warnings shared across the native API, Web UI, SAB
+// warnings, alerts and Prometheus.
 func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, error) {
 	root, cfg := d.snapshot()
 	snap := d.tracker.snapshot()
@@ -429,26 +433,26 @@ func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, err
 		rep.ToolErrors = toolProblems()
 		warnings = append(warnings, systemWarning{
 			Code: "uninitialized", Level: "WARNING",
-			Message: "Download root is not bound yet; complete setup to begin downloading.", Time: now,
+			Message: "The download folder is not set up yet. Finish setup to start downloading.", Time: now,
 		})
 	}
 
 	if snap.RootOffline {
 		warnings = append(warnings, systemWarning{
 			Code: "root_offline", Level: "ERROR",
-			Message: "Download root offline: " + snap.RootOfflineReason, Time: now,
+			Message: "The download folder is offline: " + snap.RootOfflineReason, Time: now,
 		})
 	}
 	if snap.WatchError != "" {
 		warnings = append(warnings, systemWarning{
 			Code: "watch_error", Level: "WARNING",
-			Message: "Watch folder error: " + snap.WatchError, Time: now,
+			Message: "The watch folder could not be read: " + snap.WatchError, Time: now,
 		})
 	}
 	for _, te := range rep.ToolErrors {
 		warnings = append(warnings, systemWarning{
 			Code: "missing_tool", Level: "ERROR",
-			Message: "Missing post-processing tool: " + te, Time: now,
+			Message: "A tool needed to check or unpack downloads is missing: " + te, Time: now,
 		})
 	}
 
@@ -463,7 +467,7 @@ func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, err
 	if lowSpace {
 		warnings = append(warnings, systemWarning{
 			Code: "low_space", Level: "WARNING",
-			Message: "Downloads paused due to low disk space (safety floor reached); cleanup continues running.", Time: now,
+			Message: "Downloads are paused because the download disk is down to its safety floor. Cleanup keeps running and downloads resume when space frees up.", Time: now,
 		})
 	}
 
@@ -479,7 +483,7 @@ func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, err
 			stalled = true
 			warnings = append(warnings, systemWarning{
 				Code: "stalled_queue", Level: "WARNING",
-				Message: "Queue has pending jobs but no enabled Usenet servers are configured.", Time: now,
+				Message: "Jobs are waiting, but no Usenet server is enabled.", Time: now,
 			})
 		} else {
 			var dispatchable int
@@ -488,7 +492,7 @@ func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, err
 				stalled = true
 				warnings = append(warnings, systemWarning{
 					Code: "stalled_queue", Level: "WARNING",
-					Message: "Queue is stalled with unfinished jobs waiting on holds, password input, or category bindings.", Time: now,
+					Message: "Nothing can download: every waiting job is on hold, needs a password, or has a category without a folder.", Time: now,
 				})
 			}
 		}
@@ -497,13 +501,13 @@ func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, err
 	if rep.Pending > 0 {
 		warnings = append(warnings, systemWarning{
 			Code: "pending_cleanup", Level: "ERROR",
-			Message: fmt.Sprintf("%d pending deletion(s) have not completed yet.", rep.Pending), Time: now,
+			Message: fmt.Sprintf("%d deletions have not finished yet. NZBduck keeps retrying them.", rep.Pending), Time: now,
 		})
 	}
 	if rep.Unresolved > 0 {
 		warnings = append(warnings, systemWarning{
 			Code: "unresolved_files", Level: "ERROR",
-			Message: fmt.Sprintf("%d recorded file(s) are missing or modified and require review.", rep.Unresolved), Time: now,
+			Message: fmt.Sprintf("%d files that NZBduck recorded are missing or were changed by something else. Review them on this page.", rep.Unresolved), Time: now,
 		})
 	}
 	unknownCount := len(rep.Unknown)
@@ -511,7 +515,7 @@ func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, err
 		if out.Warning != "" {
 			warnings = append(warnings, systemWarning{
 				Code: "output_root", Level: "ERROR",
-				Message: fmt.Sprintf("Category %s root unavailable: %s", out.Category, out.Warning), Time: now,
+				Message: fmt.Sprintf("The %s category folder is unavailable: %s", out.Category, out.Warning), Time: now,
 			})
 		}
 		unknownCount += len(out.Unknown)
@@ -519,7 +523,7 @@ func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, err
 			if strings.HasPrefix(item.Reason, "warning:") {
 				warnings = append(warnings, systemWarning{
 					Code: "unclaimed_threshold", Level: "WARNING",
-					Message: fmt.Sprintf("Job %d in %s has unclaimed output exceeding threshold (%d bytes, age %ds).", item.Job, out.Category, item.Allocated, item.Age), Time: now,
+					Message: fmt.Sprintf("Job %d (%s) finished %s ago, but nothing has picked up its %s of files from the category folder.", item.Job, out.Category, plainAge(item.Age), formatBytesHuman(item.Allocated)), Time: now,
 					Job: item.Job,
 				})
 			}
@@ -528,11 +532,11 @@ func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, err
 	if unknownCount > 0 {
 		warnings = append(warnings, systemWarning{
 			Code: "unknown_paths", Level: "WARNING",
-			Message: fmt.Sprintf("%d unrecorded path(s) exist inside NZBduck roots and are left untouched.", unknownCount), Time: now,
+			Message: fmt.Sprintf("%d files or folders that NZBduck did not create are inside its folders. NZBduck leaves them alone.", unknownCount), Time: now,
 		})
 	}
 	warnings = append(warnings, serverWarnings(d.db, cfg, time.Unix(now, 0))...)
-	return rep, warnings, lowSpace, stalled, nil
+	return rep, undismissed(d.db, warnings), lowSpace, stalled, nil
 }
 
 type providerStatsSummary struct {

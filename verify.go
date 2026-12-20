@@ -457,7 +457,7 @@ func (p *processing) verifySet(index payload) error {
 		return err
 	}
 	if code == 2 {
-		return failure{"PAR2 repair impossible: not enough usable recovery blocks"}
+		return failure{"PAR2 repair impossible: more is missing or damaged than the release's recovery blocks can rebuild"}
 	}
 	if code != 0 && code != 1 {
 		return fmt.Errorf("PAR2 verification error %d", code)
@@ -498,7 +498,7 @@ func (p *processing) verifySet(index payload) error {
 		return err
 	}
 	if code == 2 {
-		return failure{"PAR2 repair impossible: not enough usable recovery blocks"}
+		return failure{"PAR2 repair impossible: more is missing or damaged than the release's recovery blocks can rebuild"}
 	}
 	if code != 0 {
 		return fmt.Errorf("PAR2 repair error %d", code)

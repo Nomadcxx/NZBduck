@@ -356,9 +356,9 @@ func (j download) backoff(reason string) error {
 		if retries <= maxRetries {
 			at := time.Now().Add(retryBase << (retries - 1))
 			until = new(at.Unix())
-			reason += "; retrying after " + at.UTC().Format(time.RFC3339)
+			reason += "; retrying after " + at.Format("15:04")
 		} else {
-			reason += fmt.Sprintf("; retries exhausted, run fetch %d", j.id)
+			reason += fmt.Sprintf("; retries exhausted after %d tries, resume the job to try again", maxRetries)
 		}
 		_, err := tx.Exec("UPDATE jobs SET state='held',reason=?,hold_until=? WHERE id=?", reason, until, j.id)
 		return err

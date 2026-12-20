@@ -51,6 +51,7 @@ func (d *daemon) registerNativeAPI(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /api/v1/disk", d.requireRead(d.handleAPIDisk))
 	mux.HandleFunc("GET /api/v1/warnings", d.requireRead(d.handleAPIWarnings))
+	mux.HandleFunc("POST /api/v1/warnings/{key}/dismiss", d.requireWrite(d.handleAPIWarningDismiss))
 	mux.HandleFunc("GET /api/v1/stats", d.requireRead(d.handleAPIStats))
 	mux.HandleFunc("GET /api/v1/logs", d.requireRead(d.handleAPILogs))
 
@@ -949,6 +950,14 @@ func (d *daemon) handleAPIWarnings(w http.ResponseWriter, r *http.Request) {
 		warnings = []systemWarning{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"warnings": warnings})
+}
+
+func (d *daemon) handleAPIWarningDismiss(w http.ResponseWriter, r *http.Request) {
+	if err := d.dismissWarnings(r.PathValue("key")); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": true})
 }
 
 func (d *daemon) handleAPIStats(w http.ResponseWriter, r *http.Request) {

@@ -11,8 +11,13 @@ export interface AuthStatus {
 export interface SystemWarning {
   code: string;
   level: string;
+  /** A few plain words naming the problem. */
+  title: string;
   message: string;
   time: number;
+  job?: number;
+  /** Stable while the warning lasts; dismissals use it. */
+  key: string;
 }
 
 export interface QueueItem {

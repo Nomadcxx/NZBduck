@@ -1137,6 +1137,10 @@ func (d *daemon) sabFullStatus(w http.ResponseWriter, r *http.Request) {
 
 func (d *daemon) sabWarnings(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(sabParam(r, "name"), "clear") {
+		if err := d.dismissWarnings(); err != nil {
+			sabError(w, err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": true})
 		return
 	}

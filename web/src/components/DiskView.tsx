@@ -1,17 +1,21 @@
 import React, { useMemo, useState } from 'react';
 import {
+  apiFetch,
   CategoryView,
   DiskReport,
   DiskResponse,
   FilesystemInfo,
   formatBytes,
   formatDuration,
+  SystemWarning,
 } from '../api';
 import { IconAlert, IconCheck, IconCopy, IconExternal } from '../icons';
+import { ConfirmDialog } from './Modal';
 
 interface Props {
   disk: DiskResponse | null;
   categories: CategoryView[];
+  onRefresh: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -102,8 +106,23 @@ function describeFilesystems(rep: DiskReport): DescribedFS[] {
   });
 }
 
-export const DiskView: React.FC<Props> = ({ disk, categories, onNotify }) => {
+export const DiskView: React.FC<Props> = ({ disk, categories, onRefresh, onNotify }) => {
   const [copiedPath, setCopiedPath] = useState<string>('');
+  const [leftovers, setLeftovers] = useState<SystemWarning | null>(null);
+  const [busyKey, setBusyKey] = useState('');
+
+  const act = async (key: string, fn: () => Promise<unknown>, ok: string) => {
+    setBusyKey(key);
+    try {
+      await fn();
+      onNotify(ok);
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Request failed', true);
+    } finally {
+      setBusyKey('');
+    }
+  };
 
   const catMap = useMemo(() => {
     const map = new Map<string, CategoryView>();
@@ -146,11 +165,30 @@ export const DiskView: React.FC<Props> = ({ disk, categories, onNotify }) => {
 
       {warnings.length > 0 ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {warnings.map((w, i) => (
-            <div key={i} className={`alert ${w.level === 'ERROR' ? 'alert-error' : 'alert-warn'}`} role="alert">
+          {warnings.map((w) => (
+            <div key={w.key} className={`alert ${w.level === 'ERROR' ? 'alert-error' : 'alert-warn'}`} role="alert">
               <IconAlert />
-              <div>
-                <strong>[{w.level}: {w.code}]</strong> {w.message}
+              <div className="warning-body">
+                <strong>{w.title || (w.level === 'ERROR' ? 'Problem' : 'Warning')}</strong>
+                <span>{w.message}</span>
+                <div className="btn-row">
+                  {w.code === 'unclaimed_threshold' && w.job ? (
+                    <button type="button" className="btn btn-xs" disabled={busyKey !== ''} onClick={() => setLeftovers(w)}>
+                      Delete leftovers
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    disabled={busyKey !== ''}
+                    aria-label={`Dismiss: ${w.title || w.message}`}
+                    onClick={() =>
+                      act(w.key, () => apiFetch(`/api/v1/warnings/${w.key}/dismiss`, { method: 'POST' }), 'Dismissed. It shows again if the problem changes or comes back.')
+                    }
+                  >
+                    Dismiss
+                  </button>
+                </div>
               </div>
             </div>
           ))}
@@ -475,6 +513,22 @@ export const DiskView: React.FC<Props> = ({ disk, categories, onNotify }) => {
           })
         )}
       </section>
+
+      <ConfirmDialog
+        open={leftovers !== null}
+        title={`Delete leftovers of job #${leftovers?.job ?? ''}?`}
+        description="This marks the job as picked up and deletes the files NZBduck left in the category folder. Anything your importer already moved or copied elsewhere stays where it is."
+        confirmLabel="Delete leftovers"
+        busy={busyKey !== ''}
+        onCancel={() => setLeftovers(null)}
+        onConfirm={() => {
+          const w = leftovers;
+          if (!w) return;
+          act(w.key, () => apiFetch(`/api/v1/history/${w.job}/claim`, { method: 'POST' }), `Deleting leftovers of job #${w.job}`).then(() =>
+            setLeftovers(null),
+          );
+        }}
+      />
     </div>
   );
 };

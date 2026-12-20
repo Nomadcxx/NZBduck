@@ -56,7 +56,7 @@ func TestWarningWebhook(t *testing.T) {
 			t.Fatalf("after %v: %d notifications %q, want %d", at, n, sent, want)
 		}
 	}
-	if !strings.HasPrefix(sent[0], "NZBduck warning: Job ") || !strings.Contains(sent[0], "in tv has unclaimed output") {
+	if !strings.HasPrefix(sent[0], "NZBduck warning: Job ") || !strings.Contains(sent[0], "(tv) finished 1 hour ago, but nothing has picked up its") {
 		t.Fatalf("notification %q", sent[0])
 	}
 	// A failed delivery is logged without the URL, which carries a token.
