@@ -309,6 +309,68 @@ func health(ctx context.Context, c *nntppool.Client, n *nzb, missing map[string]
 	return repairCandidate{damage, recovery}
 }
 
+// shortfall decides from the NZB alone when PAR2 cannot rebuild what is
+// missing. Every missing payload byte needs a recovery byte, and recovery can
+// only come from articles of other files not known to be missing. Payload
+// means archives and videos other than samples. A file whose name hides what
+// it is counts as possible recovery, never as payload.
+type shortfall struct {
+	articles       map[string]shortfallArticle // not yet known missing
+	lost, recovery int64
+	missing, total int
+}
+
+type shortfallArticle struct {
+	bytes   int64
+	payload bool
+}
+
+func newShortfall(n *nzb) *shortfall {
+	s := &shortfall{articles: map[string]shortfallArticle{}}
+	for _, f := range n.Files {
+		name := subjectName(f.Subject)
+		payload := archiveName.MatchString(name) || video.MatchString(name) && !sampleName.MatchString(name)
+		for _, seg := range f.Segments {
+			s.articles[seg.ID] = shortfallArticle{seg.Bytes, payload}
+			if !payload {
+				s.recovery = capped(s.recovery, seg.Bytes)
+			}
+		}
+	}
+	s.total = len(s.articles)
+	return s
+}
+
+// add records articles every provider lacks. It fails the job as soon as
+// the release provably cannot be completed.
+func (s *shortfall) add(ids ...string) error {
+	if s == nil {
+		return nil
+	}
+	for _, id := range ids {
+		a, ok := s.articles[id]
+		if !ok {
+			continue
+		}
+		delete(s.articles, id)
+		s.missing++
+		if a.payload {
+			s.lost = capped(s.lost, a.bytes)
+		} else {
+			s.recovery -= a.bytes
+		}
+	}
+	if s.missing > 0 && s.missing == s.total {
+		return failure{fmt.Sprintf("Every article was missing from your provider (%d of %d); the release has probably been removed.", s.missing, s.total)}
+	}
+	// NZB sizes include yEnc overhead, which differs slightly between files.
+	if s.lost > s.recovery+s.recovery/50 {
+		return failure{fmt.Sprintf("Too much is missing to repair: %d of %d articles are gone from your provider. The missing %s is more than the %s of PAR2 recovery data left in the release could rebuild, so it has probably been removed.",
+			s.missing, s.total, formatBytesHuman(s.lost), formatBytesHuman(max(0, s.recovery)))}
+	}
+	return nil
+}
+
 type repairCandidate struct{ damage, recovery int64 }
 
 func (r repairCandidate) Error() string {

@@ -1079,9 +1079,13 @@ func TestStat223Body430Repair(t *testing.T) {
 	if e.read(filepath.Join(out, "example", name)) != string(data) {
 		t.Fatal("repaired content mismatch")
 	}
-	// With inline missing handling after the first health check, v2 segments
-	// must be fetched at most once (not re-downloaded per missing article).
+	// With inline missing handling after the first missing article, v2
+	// segments must be fetched at most once (not re-downloaded per missing
+	// article), and nothing probes the outstanding articles with STAT.
 	if n := e.nntp.fetched("<v2.1@test>"); n != 1 {
 		t.Fatalf("v2.1 fetched %d times, want 1", n)
+	}
+	if n := e.nntp.stats.Load(); n != 0 {
+		t.Fatalf("sent %d STAT commands with pre-check off", n)
 	}
 }

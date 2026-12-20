@@ -490,6 +490,9 @@ func (j download) writeFiles(ctx context.Context, f fetcher, dir *os.File, parts
 			if lost, ok := errors.AsType[missingArticle](err); ok {
 				if j.missing != nil && j.dest != nil {
 					j.missing[lost.ID] = true
+					if err := j.short.add(lost.ID); err != nil {
+						return err
+					}
 					gap[r.idx] = true
 					totalRem--
 					rem[r.idx]--

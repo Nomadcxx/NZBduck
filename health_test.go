@@ -1,8 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"crypto/md5"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -395,6 +397,116 @@ func TestSeqVolumeHealth(t *testing.T) {
 				if j := e.job(2); j.State != "held" || !strings.Contains(j.Reason, tc.wantMsg) {
 					t.Fatalf("job %+v", j)
 				}
+			}
+		})
+	}
+}
+
+func TestShortfall(t *testing.T) {
+	file := func(name string, sizes ...int64) string {
+		subject := `[1/1] - &quot;` + name + `&quot; yEnc`
+		if name == "" {
+			subject = "hidden"
+		}
+		var segs strings.Builder
+		for k, b := range sizes {
+			fmt.Fprintf(&segs, `<segment number="%d" bytes="%d">%s.%d@test</segment>`, k+1, b, cmp.Or(name, "hidden"), k+1)
+		}
+		return fmt.Sprintf(`<file subject="%s"><segments>%s</segments></file>`, subject, segs.String())
+	}
+	parse := func(files ...string) *nzb {
+		n, err := parseNZB([]byte("<nzb>" + strings.Join(files, "") + "</nzb>"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	n := parse(
+		file("a.part01.rar", 100, 100),
+		file("a.part02.rar", 100),
+		file("a.sample.mkv", 40),
+		file("a.par2", 10),
+		file("a.vol0+1.par2", 110),
+		file("", 25),
+	)
+	s := newShortfall(n)
+	// Recovery can come from the sample, the PAR2 files and the hidden file.
+	if s.total != 7 || s.recovery != 185 {
+		t.Fatalf("total %d recovery %d", s.total, s.recovery)
+	}
+	if err := s.add("a.part01.rar.1@test", "unknown", "a.part01.rar.1@test"); err != nil {
+		t.Fatalf("one lost part: %v", err)
+	}
+	if err := s.add("a.vol0+1.par2.1@test"); err == nil || !strings.HasPrefix(err.Error(), "Too much is missing to repair: 2 of 7 articles") {
+		t.Fatalf("lost recovery: %v", err)
+	}
+	if _, ok := errors.AsType[failure](s.add()); !ok {
+		t.Fatal("a shortfall must stay a terminal failure")
+	}
+
+	// Hidden names never count as payload, so only total loss fails.
+	hidden := newShortfall(parse(file("", 10, 10)))
+	if err := hidden.add("hidden.1@test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hidden.add("hidden.2@test"); err == nil || err.Error() != "Every article was missing from your provider (2 of 2); the release has probably been removed." {
+		t.Fatalf("all missing: %v", err)
+	}
+	var none *shortfall
+	if none.add("x") != nil {
+		t.Fatal("nil shortfall failed")
+	}
+}
+
+// TestEarlyAbort fails a job with a destination as soon as more payload is
+// missing than PAR2 could rebuild, without probing every article first.
+func TestEarlyAbort(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		lose       []int
+	}{
+		{"beyond parity", "Too much is missing to repair", []int{1, 2, 3}},
+		{"within parity", "", []int{2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			out := e.bind("movies")
+			e.configure("precheck=false")
+			dir := t.TempDir()
+			name := "Gone.2026.mkv"
+			data := make([]byte, 8*1024)
+			for i := range data {
+				data[i] = byte(i * 7)
+			}
+			e.must(os.WriteFile(filepath.Join(dir, name), data, 0600))
+			e.tool(dir, "par2", "c", "-q", "-t1", "-s1024", "-c1", "-n1", "set.par2", name)
+			files := []string{e.nntp.post(name, data, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024)}
+			paths, err := filepath.Glob(filepath.Join(dir, "*.par2"))
+			e.must(err)
+			for _, p := range paths {
+				b := []byte(e.read(p))
+				files = append(files, e.nntp.post(filepath.Base(p), b, len(b)))
+			}
+			for _, k := range tc.lose {
+				e.nntp.lose(name, k)
+			}
+			id := e.post("movies", files...)
+			err = e.try("fetch", id)
+			if n := e.nntp.stats.Load(); n != 0 {
+				t.Fatalf("sent %d STAT commands with pre-check off", n)
+			}
+			if tc.want == "" {
+				if err != nil || e.read(filepath.Join(out, "example", name)) != string(data) {
+					t.Fatalf("repair: %v", err)
+				}
+				return
+			}
+			h := e.list("history")
+			if err == nil || len(h) != 1 || h[0].State != "failed" || !strings.Contains(h[0].Reason, tc.want) {
+				t.Fatalf("fetch %v, history %+v", err, h)
+			}
+			if d := e.disk(); d.Allocated != 0 || d.Reserved != 0 {
+				t.Fatalf("disk not cleaned: %+v", d)
 			}
 		})
 	}

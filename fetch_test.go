@@ -206,7 +206,7 @@ func selfSigned() (tls.Certificate, []byte, error) {
 
 type mockNNTP struct {
 	addr                            string
-	bodies                          atomic.Int32
+	bodies, stats                   atomic.Int32
 	missing, corrupt, stall, reject atomic.Bool
 	maxConns                        atomic.Int32
 	// drop closes the connection partway through the second file's body.
@@ -311,6 +311,7 @@ func (m *mockNNTP) handle(conn net.Conn) {
 		}
 		_, gone := m.gone.Load(id)
 		if cmd == "STAT" {
+			m.stats.Add(1)
 			if m.hang.Load() {
 				io.Copy(io.Discard, conn)
 				return

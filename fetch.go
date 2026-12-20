@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"os"
@@ -126,6 +127,7 @@ type download struct {
 	// stats receives the providers' statistics when run returns, if set.
 	stats        *nntppool.ClientStats
 	tracker      *runtimeTracker
+	short        *shortfall
 	digests      map[string][16]byte
 	hashOnFinish bool
 }
@@ -583,6 +585,11 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 	}
 	j.tracker.startJob(j.id, j.attempt, targetBytes, verifiedBytes)
 	j.resuming = false
+	// Only a job with a destination fails on missing articles. Others hold,
+	// since a provider that loses everything may be having an outage.
+	if j.dest != nil {
+		j.short = newShortfall(n)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	j.timing = &downloadTiming{start: started}
@@ -617,6 +624,9 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 			return err
 		default:
 			if len(missing) > 0 {
+				if err := j.short.add(slices.Collect(maps.Keys(missing))...); err != nil {
+					return err
+				}
 				result := health(ctx, client, n, missing)
 				if _, ok := errors.AsType[repairCandidate](result); j.dest == nil || (!ok && !errors.Is(result, errCoverage)) {
 					return result
@@ -745,6 +755,19 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 			deferred = nil
 			j.tracker.setTotal(n.Bytes)
 		}
+		// A job with a destination finds the other missing articles as it
+		// downloads, at full speed, and lets PAR2 decide at the end. Probing
+		// every outstanding article first ran at a few dozen STATs a second.
+		if j.dest != nil {
+			if err := j.short.add(lost.ID); err != nil {
+				return err
+			}
+			if j.missing == nil {
+				j.missing = map[string]bool{}
+			}
+			j.missing[lost.ID] = true
+			continue
+		}
 		// BODY can fail after a successful STAT or with pre-check off.
 		// Probe only outstanding articles. A provider outage proves nothing.
 		var pending []string
@@ -763,15 +786,8 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 			return checkErr
 		}
 		missing[lost.ID] = true
-		for id := range j.missing {
-			missing[id] = true
-		}
-		result := health(ctx, client, n, missing)
-		if _, ok := errors.AsType[repairCandidate](result); (ok || errors.Is(result, errCoverage)) && j.dest != nil {
-			j.missing = missing
-			continue
-		}
-		if !errors.Is(result, errCoverage) {
+		// Without a destination the job holds unless repair is impossible.
+		if result := health(ctx, client, n, missing); !errors.Is(result, errCoverage) {
 			return result
 		}
 		break
