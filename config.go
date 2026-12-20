@@ -183,7 +183,8 @@ type config struct {
 	Floor      int64 `toml:"floor_bytes"`
 	Precheck   bool  `toml:"precheck"`
 	// RateLimit caps download speed in bytes per second. Zero means none.
-	RateLimit int64 `toml:"rate_limit_bytes"`
+	RateLimit        int64 `toml:"rate_limit_bytes"`
+	RateLimitPercent *int  `toml:"rate_limit_percent,omitempty"`
 	// RAMCacheBytes caps tmpfs staging for archived downloads. Nil auto-sizes; 0 disables.
 	RAMCacheBytes      *int64   `toml:"ram_cache_bytes,omitempty"`
 	FailureCap         *int     `toml:"failure_cap,omitempty"`
@@ -196,8 +197,37 @@ type config struct {
 	// carry a token, so the API never returns it.
 	NotifyURL     string               `toml:"notify_url,omitempty"`
 	Notifications []notificationConfig `toml:"notification,omitempty"`
+	Schedules     []scheduleConfig     `toml:"schedule,omitempty"`
 	Auth          authConfig           `toml:"auth,omitempty"`
 	Servers       []serverConfig       `toml:"server,omitempty"`
+}
+
+func (cfg config) rateLimitPercent() int {
+	if cfg.RateLimit <= 0 {
+		return 0
+	}
+	if cfg.RateLimitPercent == nil {
+		return 100
+	}
+	return max(0, min(100, *cfg.RateLimitPercent))
+}
+
+func (cfg config) effectiveRateLimit() int64 {
+	if cfg.RateLimit <= 0 {
+		return 0
+	}
+	pct := cfg.rateLimitPercent()
+	if pct <= 0 {
+		return 0
+	}
+	if pct >= 100 {
+		return cfg.RateLimit
+	}
+	eff := (cfg.RateLimit * int64(pct)) / 100
+	if eff <= 0 {
+		return 1
+	}
+	return eff
 }
 
 func (cfg config) hasEnabledNotificationEvent(event string) bool {
@@ -375,6 +405,9 @@ func validateConfig(cfg config) error {
 	if cfg.Floor <= 0 || cfg.RateLimit < 0 || (cfg.RAMCacheBytes != nil && *cfg.RAMCacheBytes < 0) {
 		return errors.New("invalid config.toml (check keys, positive floor_bytes and rate_limit_bytes of 0 or more)")
 	}
+	if cfg.RateLimitPercent != nil && (*cfg.RateLimitPercent < 0 || *cfg.RateLimitPercent > 100) {
+		return errors.New("rate_limit_percent must be between 0 and 100")
+	}
 	if cfg.FailureCap != nil && (*cfg.FailureCap < 0 || *cfg.FailureCap > 100) {
 		return errors.New("failure_cap must be between 0 and 100")
 	}
@@ -417,6 +450,20 @@ func validateConfig(cfg config) error {
 			return fmt.Errorf("duplicate notification id %q", n.ID)
 		}
 		seenNotif[key] = true
+	}
+	if len(cfg.Schedules) > maxSchedules {
+		return fmt.Errorf("at most %d schedules are allowed", maxSchedules)
+	}
+	seenSched := map[string]bool{}
+	for i, s := range cfg.Schedules {
+		if err := validateSchedule(i, s); err != nil {
+			return err
+		}
+		key := strings.ToLower(strings.TrimSpace(s.ID))
+		if seenSched[key] {
+			return fmt.Errorf("duplicate schedule id %q", s.ID)
+		}
+		seenSched[key] = true
 	}
 	for name, p := range cfg.Categories {
 		if !categoryName.MatchString(name) || p.WarnDays < 0 || p.WarnDays > 36500 || p.ExpireDays < 0 || p.ExpireDays > 36500 ||

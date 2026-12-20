@@ -635,33 +635,67 @@ func (j download) place(dir *os.File, p *part, r fetched, total int, sizes []int
 // limiter spaces requests so their bytes average out to rate per second. A
 // nil limiter never waits. One goroutine at a time uses it.
 type limiter struct {
-	rate float64
-	next time.Time
+	rateFn func() int64
+	next   time.Time
 }
 
 func newLimiter(rate int64) *limiter {
 	if rate <= 0 {
 		return nil
 	}
-	return &limiter{rate: float64(rate)}
+	return &limiter{rateFn: func() int64 { return rate }}
+}
+
+func newDynamicLimiter(rateFn func() int64) *limiter {
+	if rateFn == nil {
+		return nil
+	}
+	return &limiter{rateFn: rateFn}
 }
 
 func (l *limiter) wait(ctx context.Context, bytes int64) error {
-	if l == nil {
+	if l == nil || l.rateFn == nil {
 		return nil
 	}
+	rate := l.rateFn()
+	if rate <= 0 {
+		l.next = time.Time{}
+		return nil
+	}
+	now := time.Now()
 	at := l.next
-	if now := time.Now(); at.Before(now) {
+	if at.Before(now) {
 		at = now
 	}
-	l.next = at.Add(time.Duration(float64(bytes) / l.rate * float64(time.Second)))
-	t := time.NewTimer(time.Until(at))
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	step := time.Duration(float64(bytes) / float64(rate) * float64(time.Second))
+	l.next = at.Add(step)
+	for {
+		wait := time.Until(at)
+		if wait <= 0 {
+			return nil
+		}
+		slice := min(wait, 100*time.Millisecond)
+		t := time.NewTimer(slice)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		}
+		curRate := l.rateFn()
+		if curRate <= 0 {
+			l.next = time.Time{}
+			return nil
+		}
+		if curRate > rate {
+			rem := time.Until(at)
+			if rem > 0 {
+				scaled := time.Duration(float64(rem) * float64(rate) / float64(curRate))
+				at = time.Now().Add(scaled)
+				l.next = at.Add(time.Duration(float64(bytes) / float64(curRate) * float64(time.Second)))
+			}
+			rate = curRate
+		}
 	}
 }
 

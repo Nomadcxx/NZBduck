@@ -46,6 +46,7 @@ type daemon struct {
 	logs          *logBuffer
 	loginLimiter  *loginRateLimiter
 	notifier      *notifier
+	scheduler     *scheduler
 	wakeCh        chan struct{}
 	workerRunning atomic.Bool
 	httpMux       *http.ServeMux
@@ -71,6 +72,8 @@ func newDaemon(db *sql.DB, stateDir *os.File, statePath string, root *os.File, c
 	d.syncLogSecretsLocked()
 	d.notifier = newNotifier(d.snapshot, d.logs)
 	d.tracker.setNotifier(d.emitNotification)
+	d.scheduler = newScheduler()
+	d.tracker.setRateLimit(cfg.effectiveRateLimit())
 	d.buildRoutes()
 	return d, nil
 }
@@ -262,6 +265,7 @@ func (d *daemon) reloadConfig() error {
 		return err
 	}
 	d.syncLogSecretsLocked()
+	d.tracker.setRateLimit(d.cfg.effectiveRateLimit())
 	d.wake()
 	return nil
 }
@@ -286,6 +290,17 @@ func (d *daemon) updateConfig(fn func(*config) error) error {
 		}
 		next.Notifications = copied
 	}
+	if len(next.Schedules) > 0 {
+		copied := make([]scheduleConfig, len(next.Schedules))
+		for i, s := range next.Schedules {
+			copied[i] = s.clone()
+		}
+		next.Schedules = copied
+	}
+	if next.RateLimitPercent != nil {
+		v := *next.RateLimitPercent
+		next.RateLimitPercent = &v
+	}
 	if err := fn(&next); err != nil {
 		return err
 	}
@@ -297,6 +312,7 @@ func (d *daemon) updateConfig(fn func(*config) error) error {
 		return err
 	}
 	d.syncLogSecretsLocked()
+	d.tracker.setRateLimit(d.cfg.effectiveRateLimit())
 	d.wake()
 	return nil
 }
@@ -1019,6 +1035,7 @@ func runDaemon(ctx context.Context, db *sql.DB, stateDir *os.File, statePath str
 	stopNotify := startSystemdNotify(ctx, logger)
 	defer stopNotify()
 	go d.alertLoop(ctx, logger)
+	go d.scheduleLoop(ctx, logger)
 	d.emitNotification(notifyEvent{
 		Type:     "startup",
 		Title:    "NZBduck started",

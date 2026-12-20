@@ -668,7 +668,12 @@ func (j download) run(ctx context.Context, cfg config, n *nzb) error {
 		writeDir = ramDir
 		j.timing.ram = true
 	}
-	fetch := fetcher{client, cfg.inflight(), cfg.activeFiles(), newLimiter(cfg.RateLimit)}
+	// The tracker carries live speed-limit changes into a running download.
+	lim := newLimiter(cfg.effectiveRateLimit())
+	if j.tracker != nil {
+		lim = newDynamicLimiter(j.tracker.rateLimitBytes)
+	}
+	fetch := fetcher{client, cfg.inflight(), cfg.activeFiles(), lim}
 	skipped := 0
 	for {
 		err = j.writeFiles(ctx, fetch, writeDir, parts, n, deferred, sizes, &remaining, &done)

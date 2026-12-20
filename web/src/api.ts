@@ -50,6 +50,9 @@ export interface QueueResponse {
   paused_pp: boolean;
   speed_bytes_per_sec: number;
   rate_limit_bytes: number;
+  rate_limit_percent?: number;
+  effective_rate_limit_bytes?: number;
+  end_of_queue_action?: 'none' | 'pause_queue' | 'notify';
   active_job: number;
   post_job: number;
   items: QueueItem[] | null;
@@ -213,6 +216,9 @@ export interface SettingsView {
   floor_bytes: number;
   precheck: boolean;
   rate_limit_bytes: number;
+  rate_limit_percent?: number;
+  effective_rate_limit_bytes?: number;
+  end_of_queue_action?: 'none' | 'pause_queue' | 'notify';
   failure_cap: number;
   failure_window_hours: number;
   nzb_retention_days: number;
@@ -317,6 +323,42 @@ export interface NotificationTestResult {
   ok: boolean;
   latency_ms: number;
   error?: string;
+}
+
+export type ScheduleAction =
+  | 'speedlimit'
+  | 'pause_all'
+  | 'resume_all'
+  | 'pause_pp'
+  | 'resume_pp'
+  | 'enable_server'
+  | 'disable_server';
+
+export type ScheduleDay = 'daily' | 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
+
+export interface ScheduleTelemetry {
+  last_run_at?: number;
+  last_result?: string;
+  last_error?: string;
+  run_count: number;
+}
+
+export interface ScheduleView {
+  id: string;
+  name: string;
+  enabled: boolean;
+  days: ScheduleDay[];
+  time: string;
+  action: ScheduleAction;
+  value?: string;
+  stats: ScheduleTelemetry;
+}
+
+export interface SchedulesResponse {
+  schedules: ScheduleView[];
+  server_names: string[];
+  supported_actions: ScheduleAction[];
+  supported_days: ScheduleDay[];
 }
 
 

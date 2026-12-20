@@ -28,6 +28,8 @@ func (d *daemon) registerNativeAPI(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/queue/pause-pp", d.requireWrite(d.handleAPIQueuePausePP))
 	mux.HandleFunc("POST /api/v1/queue/resume-pp", d.requireWrite(d.handleAPIQueueResumePP))
 	mux.HandleFunc("POST /api/v1/queue/reorder", d.requireWrite(d.handleAPIQueueReorder))
+	mux.HandleFunc("POST /api/v1/queue/speedlimit", d.requireWrite(d.handleAPIQueueSpeedLimit))
+	mux.HandleFunc("PUT /api/v1/queue/end-action", d.requireWrite(d.handleAPIQueueEndAction))
 	mux.HandleFunc("POST /api/v1/queue/{id}/pause", d.requireWrite(d.handleAPIJobPause))
 	mux.HandleFunc("POST /api/v1/queue/{id}/resume", d.requireWrite(d.handleAPIJobResume))
 	mux.HandleFunc("POST /api/v1/queue/{id}/priority", d.requireWrite(d.handleAPIJobPriority))
@@ -55,6 +57,10 @@ func (d *daemon) registerNativeAPI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/notifications", d.requireRead(d.handleAPINotificationsGet))
 	mux.HandleFunc("PUT /api/v1/notifications", d.requireWrite(d.handleAPINotificationsPut))
 	mux.HandleFunc("POST /api/v1/notifications/test", d.requireWrite(d.handleAPINotificationsTest))
+
+	mux.HandleFunc("GET /api/v1/schedules", d.requireRead(d.handleAPISchedulesGet))
+	mux.HandleFunc("PUT /api/v1/schedules", d.requireWrite(d.handleAPISchedulesPut))
+	mux.HandleFunc("POST /api/v1/schedules/{id}/run", d.requireWrite(d.handleAPIScheduleRun))
 
 	mux.HandleFunc("GET /api/v1/categories", d.requireRead(d.handleAPICategoriesGet))
 	mux.HandleFunc("PUT /api/v1/categories/{name}", d.requireWrite(d.handleAPICategoryPut))
@@ -391,14 +397,17 @@ func (d *daemon) handleAPIQueue(w http.ResponseWriter, r *http.Request) {
 	pausedPP := getGlobalPausePP(d.db)
 	snap := d.tracker.snapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"paused":              paused,
-		"pause_until":         pauseUntil,
-		"paused_pp":           pausedPP,
-		"speed_bytes_per_sec": int64(snap.SpeedBPS),
-		"rate_limit_bytes":    cfg.RateLimit,
-		"active_job":          snap.ActiveJob,
-		"post_job":            snap.PostJob,
-		"items":               items,
+		"paused":                     paused,
+		"pause_until":                pauseUntil,
+		"paused_pp":                  pausedPP,
+		"speed_bytes_per_sec":        int64(snap.SpeedBPS),
+		"rate_limit_bytes":           cfg.RateLimit,
+		"rate_limit_percent":         cfg.rateLimitPercent(),
+		"effective_rate_limit_bytes": cfg.effectiveRateLimit(),
+		"end_of_queue_action":        getEndOfQueueAction(d.db),
+		"active_job":                 snap.ActiveJob,
+		"post_job":                   snap.PostJob,
+		"items":                      items,
 	})
 }
 
@@ -1194,19 +1203,22 @@ func (d *daemon) handleAPISettingsGet(w http.ResponseWriter, r *http.Request) {
 		dlRoot = root.Name()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"listen":               cfg.listenAddr(),
-		"download_root":        dlRoot,
-		"state_dir":            d.statePath,
-		"floor_bytes":          cfg.Floor,
-		"precheck":             cfg.Precheck,
-		"rate_limit_bytes":     cfg.RateLimit,
-		"failure_cap":          cfg.failureCap(),
-		"failure_window_hours": int(cfg.failureWindowSeconds() / 3600),
-		"nzb_retention_days":   cfg.nzbRetentionDays(),
-		"watch_dir":            cfg.WatchDir,
-		"watch_category":       cfg.WatchCategory,
-		"allow_private_urls":   cfg.AllowPrivateURLs,
-		"auth_username":        cfg.Auth.Username,
+		"listen":                     cfg.listenAddr(),
+		"download_root":              dlRoot,
+		"state_dir":                  d.statePath,
+		"floor_bytes":                cfg.Floor,
+		"precheck":                   cfg.Precheck,
+		"rate_limit_bytes":           cfg.RateLimit,
+		"rate_limit_percent":         cfg.rateLimitPercent(),
+		"effective_rate_limit_bytes": cfg.effectiveRateLimit(),
+		"end_of_queue_action":        getEndOfQueueAction(d.db),
+		"failure_cap":                cfg.failureCap(),
+		"failure_window_hours":       int(cfg.failureWindowSeconds() / 3600),
+		"nzb_retention_days":         cfg.nzbRetentionDays(),
+		"watch_dir":                  cfg.WatchDir,
+		"watch_category":             cfg.WatchCategory,
+		"allow_private_urls":         cfg.AllowPrivateURLs,
+		"auth_username":              cfg.Auth.Username,
 	})
 }
 
@@ -1216,6 +1228,7 @@ func (d *daemon) handleAPISettingsPut(w http.ResponseWriter, r *http.Request) {
 		FloorBytes         *int64    `json:"floor_bytes"`
 		Precheck           *bool     `json:"precheck"`
 		RateLimitBytes     *int64    `json:"rate_limit_bytes"`
+		RateLimitPercent   *int      `json:"rate_limit_percent"`
 		FailureCap         *int      `json:"failure_cap"`
 		FailureWindowHours *int      `json:"failure_window_hours"`
 		NZBRetentionDays   *int      `json:"nzb_retention_days"`
@@ -1244,6 +1257,18 @@ func (d *daemon) handleAPISettingsPut(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.RateLimitBytes != nil {
 			c.RateLimit = *req.RateLimitBytes
+			if req.RateLimitPercent == nil {
+				if *req.RateLimitBytes > 0 && c.RateLimitPercent != nil && *c.RateLimitPercent == 0 {
+					v := 100
+					c.RateLimitPercent = &v
+				} else if *req.RateLimitBytes == 0 {
+					c.RateLimitPercent = nil
+				}
+			}
+		}
+		if req.RateLimitPercent != nil {
+			v := *req.RateLimitPercent
+			c.RateLimitPercent = &v
 		}
 		if req.FailureCap != nil {
 			v := *req.FailureCap
@@ -1419,11 +1444,11 @@ func (d *daemon) handleAPIImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":   true,
-		"servers":  added,
-		"skipped":  skipped,
+		"status":        true,
+		"servers":       added,
+		"skipped":       skipped,
 		"notifications": notifsAdded,
-		"warnings": parsed.Warnings,
+		"warnings":      parsed.Warnings,
 	})
 }
 

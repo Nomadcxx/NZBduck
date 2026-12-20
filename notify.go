@@ -245,6 +245,7 @@ type notifyEvent struct {
 	Status          string    `json:"status,omitempty"`
 	Reason          string    `json:"reason,omitempty"`
 	WarningCode     string    `json:"warning_code,omitempty"`
+	ForceAllEnabled bool      `json:"-"`
 }
 
 type notificationTelemetry struct {
@@ -366,7 +367,7 @@ func (n *notifier) deliverEvent(ctx context.Context, cfg config, ev notifyEvent)
 		if !ch.isEnabled() {
 			continue
 		}
-		if !ch.subscribesEvent(ev.Type) {
+		if !ev.ForceAllEnabled && !ch.subscribesEvent(ev.Type) {
 			continue
 		}
 		if !ch.matchesCategory(ev.Category) {

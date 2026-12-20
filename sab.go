@@ -380,6 +380,25 @@ func (d *daemon) sabQueue(w http.ResponseWriter, r *http.Request) {
 		case "change_opts", "change_script":
 			d.sabChangeOpts(w, r, name)
 			return
+		case "change_complete_action":
+			act := strings.ToLower(strings.TrimSpace(sabParam(r, "value")))
+			switch act {
+			case "", "none":
+				act = "none"
+			case "pause_all", "pause_queue":
+				act = "pause_queue"
+			case "notify":
+				act = "notify"
+			default:
+				sabError(w, "unsupported complete action")
+				return
+			}
+			if err := setEndOfQueueAction(d.db, act); err != nil {
+				sabError(w, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": true})
+			return
 		default:
 			sabError(w, "unknown queue action")
 			return
@@ -486,9 +505,16 @@ func (d *daemon) sabQueue(w http.ResponseWriter, r *http.Request) {
 	}
 	speedLimitAbs := ""
 	speedLimitPct := "0"
-	if cfg.RateLimit > 0 {
-		speedLimitAbs = strconv.FormatInt(cfg.RateLimit, 10)
-		speedLimitPct = "100"
+	if eff := cfg.effectiveRateLimit(); eff > 0 {
+		speedLimitAbs = strconv.FormatInt(eff, 10)
+		speedLimitPct = strconv.Itoa(cfg.rateLimitPercent())
+	}
+	var finishAction any
+	switch getEndOfQueueAction(d.db) {
+	case "pause_queue":
+		finishAction = "pause_all"
+	case "notify":
+		finishAction = "notify"
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -496,7 +522,7 @@ func (d *daemon) sabQueue(w http.ResponseWriter, r *http.Request) {
 			"status":          statusStr,
 			"paused":          paused,
 			"paused_all":      paused && getGlobalPausePP(d.db),
-			"finishaction":    nil,
+			"finishaction":    finishAction,
 			"quota":           "0 ",
 			"left_quota":      "0 ",
 			"have_quota":      false,
@@ -975,10 +1001,11 @@ func (d *daemon) sabGetConfig(w http.ResponseWriter, r *http.Request) {
 			"history_retention_option": "all",
 			"history_retention_number": 0,
 			"bandwidth_max":            bwMax,
-			"bandwidth_perc":           100,
+			"bandwidth_perc":           cfg.rateLimitPercent(),
 		},
 		"categories": cats,
 		"servers":    servers,
+		"schedules":  sabSchedulesConfig(cfg.Schedules),
 		"sorters":    []any{},
 	}
 	// Like SAB, section and keyword narrow the reply. Unknown names give {}.
@@ -1039,9 +1066,9 @@ func (d *daemon) sabFullStatus(w http.ResponseWriter, r *http.Request) {
 
 	speedLimitAbs := ""
 	speedLimitPct := "0"
-	if cfg.RateLimit > 0 {
-		speedLimitAbs = strconv.FormatInt(cfg.RateLimit, 10)
-		speedLimitPct = "100"
+	if eff := cfg.effectiveRateLimit(); eff > 0 {
+		speedLimitAbs = strconv.FormatInt(eff, 10)
+		speedLimitPct = strconv.Itoa(cfg.rateLimitPercent())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": map[string]any{
@@ -1189,15 +1216,7 @@ func (d *daemon) sabConfigAction(w http.ResponseWriter, r *http.Request) {
 		d.wake()
 		writeJSON(w, http.StatusOK, map[string]any{"status": true})
 	case "speedlimit":
-		bps, err := parseSpeedValue(val)
-		if err != nil || bps < 0 {
-			sabError(w, "invalid speedlimit")
-			return
-		}
-		if err := d.updateConfig(func(c *config) error {
-			c.RateLimit = bps
-			return nil
-		}); err != nil {
+		if _, err := d.applySpeedLimitString(val); err != nil {
 			sabError(w, err.Error())
 			return
 		}

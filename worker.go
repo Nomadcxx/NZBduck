@@ -347,12 +347,28 @@ func (w *worker) checkQueueDone() {
 	}
 	if active == 0 {
 		w.hadActiveWork = false
+		endAction := getEndOfQueueAction(w.db)
+		if endAction == "pause_queue" {
+			if err := setGlobalPause(w.db, true, 0); err != nil {
+				w.log.Printf("end-of-queue pause failed: %v", err)
+			} else {
+				w.log.Printf("end-of-queue action: queue paused")
+			}
+			_ = setEndOfQueueAction(w.db, "none")
+		} else if endAction == "notify" {
+			_ = setEndOfQueueAction(w.db, "none")
+		}
+		msg := "All active downloads and post-processing jobs have finished."
+		if endAction == "pause_queue" {
+			msg = "All active downloads finished; queue has been paused by end-of-queue action."
+		}
 		w.emitNotification(notifyEvent{
-			Type:     "queue_done",
-			Title:    "Queue completed",
-			Message:  "All active downloads and post-processing jobs have finished.",
-			Severity: "success",
-			Status:   "idle",
+			Type:            "queue_done",
+			Title:           "Queue completed",
+			Message:         msg,
+			Severity:        "success",
+			Status:          "idle",
+			ForceAllEnabled: endAction == "notify",
 		})
 	}
 }

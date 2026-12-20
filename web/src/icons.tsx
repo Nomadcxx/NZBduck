@@ -370,3 +370,17 @@ export const IconSend: React.FC<IconProps> = ({ size = 15, className }) => (
     <path d="M22 2 11 13" />
   </svg>
 );
+
+export const IconClock: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg {...base(size, className)}>
+    <circle cx="12" cy="12" r="9" />
+    <polyline points="12 7 12 12 15.5 14" />
+  </svg>
+);
+
+export const IconGauge: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...base(size, className)}>
+    <path d="M12 14l4-4" />
+    <path d="M3.34 19a10 10 0 1 1 17.32 0" />
+  </svg>
+);

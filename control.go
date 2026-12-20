@@ -497,6 +497,34 @@ func getGlobalPausePP(db queryer) bool {
 	return getRuntimeState(db, "paused_pp") == "1"
 }
 
+func validEndOfQueueAction(action string) bool {
+	switch action {
+	case "none", "pause_queue", "notify":
+		return true
+	default:
+		return false
+	}
+}
+
+func getEndOfQueueAction(db queryer) string {
+	v := strings.ToLower(strings.TrimSpace(getRuntimeState(db, "end_of_queue_action")))
+	if validEndOfQueueAction(v) {
+		return v
+	}
+	return "none"
+}
+
+func setEndOfQueueAction(db *sql.DB, action string) error {
+	a := strings.ToLower(strings.TrimSpace(action))
+	if a == "" {
+		a = "none"
+	}
+	if !validEndOfQueueAction(a) {
+		return errors.New("end_of_queue_action must be none, pause_queue, or notify")
+	}
+	return setRuntimeState(db, "end_of_queue_action", a)
+}
+
 type stageEntry struct {
 	Stage   string `json:"stage"`
 	Time    int64  `json:"time"`

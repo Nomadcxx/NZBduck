@@ -17,6 +17,7 @@ import {
   IconCheck,
   IconDisk,
   IconFolder,
+  IconGauge,
   IconGlobe,
   IconLock,
   IconPause,
@@ -122,6 +123,29 @@ export const QueueView: React.FC<Props> = ({
   const [discardTarget, setDiscardTarget] = useState<QueueItem | null>(null);
   const [discardBusy, setDiscardBusy] = useState(false);
   const addSummaryRef = useRef<HTMLDivElement>(null);
+  const [showSpeedPop, setShowSpeedPop] = useState(false);
+  const [speedMaxMB, setSpeedMaxMB] = useState('0');
+  const [speedPct, setSpeedPct] = useState(100);
+  const [speedBusy, setSpeedBusy] = useState(false);
+  const speedPopRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showSpeedPop) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowSpeedPop(false);
+    };
+    const onDown = (e: MouseEvent) => {
+      if (speedPopRef.current && !speedPopRef.current.contains(e.target as Node)) {
+        setShowSpeedPop(false);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('mousedown', onDown);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('mousedown', onDown);
+    };
+  }, [showSpeedPop]);
 
   useEffect(() => {
     if (addSignal > prevAddSignal.current) {
@@ -297,6 +321,72 @@ export const QueueView: React.FC<Props> = ({
 
   const addErr = (id: string) => addErrors.find((e) => e.fieldId === id)?.message;
 
+  const maxRate = queue?.rate_limit_bytes || 0;
+  const ratePct = queue?.rate_limit_percent ?? (maxRate > 0 ? 100 : 0);
+  const effectiveRate = queue?.effective_rate_limit_bytes ?? (maxRate > 0 && ratePct > 0 ? Math.round((maxRate * ratePct) / 100) : 0);
+  const endAction = queue?.end_of_queue_action || 'none';
+
+  const toggleSpeedPopover = () => {
+    if (!showSpeedPop) {
+      const mb = maxRate > 0 ? maxRate / (1024 * 1024) : 0;
+      setSpeedMaxMB(mb > 0 ? String(Number(mb.toFixed(2))) : '0');
+      setSpeedPct(maxRate > 0 ? ratePct : 100);
+    }
+    setShowSpeedPop((v) => !v);
+  };
+
+  const applySpeedLimit = async (payload: { bytes_per_sec?: number; percent?: number }, msg: string) => {
+    setSpeedBusy(true);
+    try {
+      await apiFetch('/api/v1/queue/speedlimit', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      onNotify(msg);
+      setShowSpeedPop(false);
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to update speed limit', true);
+    } finally {
+      setSpeedBusy(false);
+    }
+  };
+
+  const submitSpeedPopover = (e: React.FormEvent) => {
+    e.preventDefault();
+    const mb = parseFloat(speedMaxMB);
+    if (!Number.isFinite(mb) || mb < 0) {
+      onNotify('Enter 0 (unlimited) or a positive MiB/s limit.', true);
+      return;
+    }
+    const bps = Math.round(mb * 1024 * 1024);
+    if (bps <= 0) {
+      applySpeedLimit({ bytes_per_sec: 0, percent: 0 }, 'Speed limit removed (unlimited)');
+      return;
+    }
+    const pct = Math.max(0, Math.min(100, Math.round(speedPct)));
+    const eff = pct > 0 ? Math.round((bps * pct) / 100) : 0;
+    applySpeedLimit(
+      { bytes_per_sec: bps, percent: pct },
+      eff > 0 ? `Speed cap set to ${formatSpeed(eff)} (${pct}%)` : 'Speed limit temporarily uncapped (0%)',
+    );
+  };
+
+  const updateEndAction = async (nextAction: 'none' | 'pause_queue' | 'notify') => {
+    const labels = {
+      none: 'End-of-queue action cleared',
+      pause_queue: 'Queue will pause when empty',
+      notify: 'Will send a one-shot notification when queue empties',
+    };
+    await action(
+      () =>
+        apiFetch('/api/v1/queue/end-action', {
+          method: 'PUT',
+          body: JSON.stringify({ action: nextAction }),
+        }),
+      labels[nextAction],
+    );
+  };
   const speed = queue?.speed_bytes_per_sec || 0;
   const speedParts = splitSpeed(speed);
   const totalRemaining = items.reduce((acc, it) => acc + Math.max(0, it.remaining_bytes || 0), 0);
@@ -426,6 +516,131 @@ export const QueueView: React.FC<Props> = ({
             {items.length} {items.length === 1 ? 'job' : 'jobs'} · {formatBytes(totalRemaining)} remaining
             {totalEta > 0 ? ` · ETA ${formatDuration(totalEta)}` : ''}
           </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
+            <div className="speed-popover-wrap" ref={speedPopRef}>
+              <button
+                type="button"
+                className={`speed-pill-btn tabular ${effectiveRate > 0 ? 'active' : ''}`}
+                aria-expanded={showSpeedPop}
+                aria-haspopup="dialog"
+                aria-label="Configure download speed limit"
+                onClick={toggleSpeedPopover}
+              >
+                <IconGauge size={14} />
+                <span>
+                  {effectiveRate > 0
+                    ? `Cap: ${formatSpeed(effectiveRate)}${ratePct > 0 && ratePct < 100 ? ` (${ratePct}%)` : ''}`
+                    : 'Cap: Unlimited'}
+                </span>
+              </button>
+
+              {showSpeedPop && (
+                <form
+                  className="speed-popover"
+                  role="dialog"
+                  aria-label="Speed limit controls"
+                  onSubmit={submitSpeedPopover}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <strong style={{ fontSize: 13.5 }}>Live Bandwidth Cap</strong>
+                    <span className="field-help tabular" style={{ fontSize: 11.5 }}>
+                      Applies immediately
+                    </span>
+                  </div>
+
+                  {maxRate > 0 && (
+                    <div className="notif-chip-row" aria-label="Quick percentage presets">
+                      {[0, 25, 50, 75, 100].map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          disabled={speedBusy}
+                          className={`notif-chip tabular ${ratePct === pct ? 'active' : ''}`}
+                          onClick={() =>
+                            applySpeedLimit(
+                              { percent: pct },
+                              pct === 0
+                                ? 'Speed cap uncapped (0%)'
+                                : `Speed scaled to ${pct}% (${formatSpeed(Math.round((maxRate * pct) / 100))})`,
+                            )
+                          }
+                        >
+                          {pct === 0 ? 'Unlimited' : `${pct}%`}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="field">
+                    <label htmlFor="quick-speed-max">Max line speed (MiB/s, 0 = unlimited)</label>
+                    <input
+                      id="quick-speed-max"
+                      type="number"
+                      min={0}
+                      step="0.5"
+                      className="mono"
+                      value={speedMaxMB}
+                      onChange={(e) => setSpeedMaxMB(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="field">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                      <label htmlFor="quick-speed-pct">Throttle percentage</label>
+                      <span className="mono tabular" style={{ fontWeight: 700 }}>
+                        {speedPct}%
+                        {(parseFloat(speedMaxMB) || 0) > 0 && speedPct > 0
+                          ? ` · ${formatSpeed(Math.round((parseFloat(speedMaxMB) || 0) * 1024 * 1024 * speedPct / 100))}`
+                          : ' · Unlimited'}
+                      </span>
+                    </div>
+                    <input
+                      id="quick-speed-pct"
+                      type="range"
+                      className="speed-slider"
+                      min={0}
+                      max={100}
+                      step={5}
+                      disabled={(parseFloat(speedMaxMB) || 0) <= 0}
+                      value={speedPct}
+                      onChange={(e) => setSpeedPct(parseInt(e.target.value, 10) || 0)}
+                    />
+                  </div>
+
+                  <div className="btn-row" style={{ justifyContent: 'space-between' }}>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      disabled={speedBusy}
+                      onClick={() => applySpeedLimit({ bytes_per_sec: 0, percent: 0 }, 'Speed limit removed (unlimited)')}
+                    >
+                      Remove Cap
+                    </button>
+                    <div className="btn-row">
+                      <button type="button" className="btn btn-xs" onClick={() => setShowSpeedPop(false)}>
+                        Close
+                      </button>
+                      <button type="submit" className="btn btn-xs btn-primary" disabled={speedBusy}>
+                        {speedBusy ? 'Saving...' : 'Apply'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
+            </div>
+
+            <select
+              id="queue-end-action"
+              className="queue-end-select"
+              aria-label="Action when queue empties"
+              value={endAction}
+              onChange={(e) => updateEndAction(e.target.value as 'none' | 'pause_queue' | 'notify')}
+            >
+              <option value="none">On queue empty: Do nothing</option>
+              <option value="pause_queue">On queue empty: Pause queue</option>
+              <option value="notify">On queue empty: Notify once</option>
+            </select>
+          </div>
           {(downloadingItem || postProcItem || queue?.paused_pp) && (
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
               {downloadingItem && (
@@ -445,7 +660,7 @@ export const QueueView: React.FC<Props> = ({
 
         <Sparkline
           samples={speedHistory}
-          rateLimitBytes={queue?.rate_limit_bytes || 0}
+          rateLimitBytes={effectiveRate}
         />
       </section>
 

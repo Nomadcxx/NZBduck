@@ -2658,3 +2658,92 @@ input.inline-pw-input {
     grid-template-columns: 1fr;
   }
 }
+
+/* ── Schedules & Speed-Limit Popover ───────────────────────────────────────── */
+.sched-time-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--shape-pill);
+  background: var(--md-surf-highest);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.speed-popover-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.speed-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: var(--shape-pill);
+  background: var(--md-surf-high);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms var(--ease-m3);
+}
+
+.speed-pill-btn:hover {
+  background: var(--md-surf-highest);
+}
+
+.speed-pill-btn.active {
+  background: var(--brand-container);
+  color: var(--brand-on-container);
+}
+
+.speed-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 40;
+  width: min(360px, calc(100vw - 32px));
+  padding: 16px;
+  border-radius: var(--shape-lg);
+  background: var(--md-surf-high);
+  box-shadow: var(--shadow-sheet);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.speed-slider {
+  width: 100%;
+  accent-color: var(--brand-primary);
+  cursor: pointer;
+}
+
+.queue-end-select {
+  min-height: 34px;
+  padding: 4px 30px 4px 12px;
+  border-radius: var(--shape-pill);
+  background-color: var(--md-surf-high);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  border: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 640px) {
+  .speed-popover {
+    position: fixed;
+    top: auto;
+    bottom: 16px;
+    left: 16px;
+    right: 16px;
+    width: auto;
+    z-index: 80;
+  }
+}

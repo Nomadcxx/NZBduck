@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -138,10 +139,28 @@ type runtimeTracker struct {
 	postJob           int64
 	cleanupRequested  bool
 	onNotify          func(notifyEvent)
+	rateLimit         atomic.Int64
 }
 
 func newRuntimeTracker() *runtimeTracker {
 	return &runtimeTracker{startedAt: time.Now()}
+}
+
+func (r *runtimeTracker) setRateLimit(bps int64) {
+	if r == nil {
+		return
+	}
+	if bps < 0 {
+		bps = 0
+	}
+	r.rateLimit.Store(bps)
+}
+
+func (r *runtimeTracker) rateLimitBytes() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.rateLimit.Load()
 }
 
 func (r *runtimeTracker) setNotifier(fn func(notifyEvent)) {
