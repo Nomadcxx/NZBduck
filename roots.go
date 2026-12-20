@@ -38,6 +38,11 @@ type policy struct {
 	// Content sets the payload filter: "any", "video", or "audio". When empty,
 	// it derives from VideoOnly (or "audio" when Library is set on legacy configs).
 	Content string `toml:"content,omitempty" json:"content,omitempty"`
+	// PostWebhookURL receives a JSON POST, signed with PostWebhookSecret,
+	// after each job publishes: the safe stand-in for SABnzbd's scripts.
+	// Either may carry credentials, so the API never returns them.
+	PostWebhookURL    string `toml:"post_webhook_url,omitempty" json:"-"`
+	PostWebhookSecret string `toml:"post_webhook_secret,omitempty" json:"-"`
 }
 
 var categoryName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)

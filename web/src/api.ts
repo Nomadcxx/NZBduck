@@ -254,6 +254,8 @@ export interface CategoryView {
   online: boolean;
   error?: string;
   policy: CategoryPolicy;
+  /** The post-publish webhook, masked; its URL and secret are never returned. */
+  webhook?: { url_masked?: string; has_secret: boolean };
 }
 
 export interface SettingsView {

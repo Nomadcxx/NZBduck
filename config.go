@@ -598,6 +598,15 @@ func validateConfig(cfg config) error {
 		if p.Library != "" && (!filepath.IsAbs(p.Library) || filepath.Clean(p.Library) != p.Library || strings.ContainsAny(p.Library, "\r\n\x00")) {
 			return errors.New("category library must be a clean absolute path")
 		}
+		if p.PostWebhookURL != "" {
+			u, err := url.Parse(p.PostWebhookURL)
+			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || len(p.PostWebhookURL) > 2048 || strings.ContainsAny(p.PostWebhookURL, "\r\n\x00 ") {
+				return fmt.Errorf("category %s: post-publish webhook must be an http or https address", name)
+			}
+		}
+		if len(p.PostWebhookSecret) > 256 || strings.ContainsAny(p.PostWebhookSecret, "\r\n\x00") {
+			return fmt.Errorf("category %s: webhook secret must be at most 256 characters", name)
+		}
 		if p.Content != "" && p.Content != "any" && p.Content != "video" && p.Content != "audio" {
 			return errors.New("category content must be any, video, or audio")
 		}

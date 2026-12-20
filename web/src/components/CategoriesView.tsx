@@ -75,11 +75,13 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
   const [bindErrorList, setBindErrorList] = useState<FormFieldError[]>([]);
   const [deleteCat, setDeleteCat] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [hook, setHook] = useState({ saved: '', hasSecret: false, url: '', secret: '', remove: false });
   const editErrRef = useRef<HTMLDivElement | null>(null);
   const bindErrRef = useRef<HTMLDivElement | null>(null);
 
-  const openEditModal = (name: string, policy: CategoryPolicy, isNew: boolean) => {
+  const openEditModal = (name: string, policy: CategoryPolicy, isNew: boolean, webhook?: CategoryView['webhook']) => {
     const content = resolveContent(policy);
+    setHook({ saved: webhook?.url_masked || '', hasSecret: Boolean(webhook?.has_secret), url: '', secret: '', remove: false });
     setEditErrors({});
     setEditErrorList([]);
     setEditCat({
@@ -130,6 +132,9 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
     if (editCat.policy.library && !editCat.policy.library.startsWith('/')) {
       addErr('cat-library', 'Library folder must be an absolute path.');
     }
+    if (hook.url.trim() && !/^https?:\/\/\S+$/i.test(hook.url.trim())) {
+      addErr('cat-hook', 'Webhook must be an http or https address.');
+    }
     if (editCat.policy.password_hold_hours < 0 || editCat.policy.password_hold_hours > 720) {
       addErr('cat-pwhold', 'Password hold must be between 0 and 720 hours.');
     }
@@ -141,11 +146,15 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
     }
 
     const content = resolveContent(editCat.policy);
-    const payload: CategoryPolicy = {
+    const payload: CategoryPolicy & { post_webhook_url?: string; post_webhook_secret?: string } = {
       ...editCat.policy,
       content,
       video_only: content === 'video',
     };
+    // Omitted webhook fields keep the saved ones.
+    if (hook.remove) payload.post_webhook_url = '';
+    else if (hook.url.trim()) payload.post_webhook_url = hook.url.trim();
+    if (!hook.remove && hook.secret) payload.post_webhook_secret = hook.secret;
 
     setBusy(true);
     try {
@@ -296,7 +305,7 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                     type="button"
                     className="btn btn-sm"
                     aria-label={`Edit rules for ${c.name}`}
-                    onClick={() => openEditModal(c.name, { ...c.policy }, false)}
+                    onClick={() => openEditModal(c.name, { ...c.policy }, false, c.webhook)}
                   >
                     <IconSliders size={13} /> Edit Rules
                   </button>
@@ -527,6 +536,50 @@ export const CategoriesView: React.FC<Props> = ({ categories, onRefresh, onNotif
                 <span id="cat-library-help" className="field-help">
                   Leave blank if an importer watches the completion folder (Plex2Jellyfin, Sonarr, Radarr, Wizarrd). Or enter an existing folder on the same filesystem to atomically move each finished release folder there under the job name (never overwrites existing folders).
                 </span>
+              )}
+            </div>
+
+            <div className="field">
+              <label htmlFor="cat-hook">Post-publish webhook (optional)</label>
+              <input
+                id="cat-hook"
+                type="url"
+                className="mono"
+                autoComplete="off"
+                placeholder={hook.saved ? `Saved: ${hook.saved} (leave blank to keep)` : 'https://jellyfin.local/refresh'}
+                value={hook.url}
+                disabled={hook.remove}
+                aria-invalid={Boolean(editErrors['cat-hook']) || undefined}
+                aria-describedby={editErrors['cat-hook'] ? 'cat-hook-err' : 'cat-hook-help'}
+                onChange={(e) => setHook({ ...hook, url: e.target.value })}
+              />
+              {editErrors['cat-hook'] ? (
+                <p id="cat-hook-err" className="field-error">{editErrors['cat-hook']}</p>
+              ) : (
+                <span id="cat-hook-help" className="field-help">
+                  After each job publishes, NZBduck POSTs JSON (job, title, category, output folder, files) here. With a secret,
+                  the X-NZBduck-Signature header carries sha256=HMAC of the body. No scripts run on this machine.
+                </span>
+              )}
+            </div>
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="cat-hook-secret">Webhook signing secret</label>
+                <input
+                  id="cat-hook-secret"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={hook.hasSecret ? 'Saved (leave blank to keep)' : 'Optional'}
+                  value={hook.secret}
+                  disabled={hook.remove}
+                  onChange={(e) => setHook({ ...hook, secret: e.target.value })}
+                />
+              </div>
+              {hook.saved && (
+                <label className="checkbox-row" style={{ alignSelf: 'end' }}>
+                  <input type="checkbox" checked={hook.remove} onChange={(e) => setHook({ ...hook, remove: e.target.checked })} />
+                  <span>Remove the webhook</span>
+                </label>
               )}
             </div>
 

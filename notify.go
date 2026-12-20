@@ -247,6 +247,9 @@ type notifyEvent struct {
 	Reason          string    `json:"reason,omitempty"`
 	WarningCode     string    `json:"warning_code,omitempty"`
 	ForceAllEnabled bool      `json:"-"`
+	// Hook, when set, makes this a category's post-publish webhook rather
+	// than a notification.
+	Hook *postHook `json:"-"`
 }
 
 type notificationTelemetry struct {
@@ -287,6 +290,10 @@ func newNotifier(snapshot func() (*os.File, config), out io.Writer) *notifier {
 				return
 			case ev := <-n.queue:
 				_, cfg := snapshot()
+				if ev.Hook != nil {
+					n.deliverHook(ctx, cfg, *ev.Hook)
+					continue
+				}
 				n.deliverEvent(ctx, cfg, ev)
 			}
 		}

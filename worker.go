@@ -293,6 +293,13 @@ func (w *worker) notifyJobOutcome(id int64) {
 		} else if w.cfg.rules(cat).Library != "" {
 			status = "published (library handoff pending)"
 		}
+		if state == "completed" {
+			if h, err := publishedHook(w.db, w.cfg, id); err != nil {
+				w.log.Printf("post-publish webhook for job %d: %v", id, err)
+			} else if h != nil {
+				w.emitNotification(notifyEvent{Type: "published", Hook: h})
+			}
+		}
 		w.emitNotification(notifyEvent{
 			Type:            "complete",
 			Title:           "Download complete: " + title,

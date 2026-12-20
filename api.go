@@ -1179,6 +1179,10 @@ type apiCategoryView struct {
 	WorkPath  string `json:"work_path,omitempty"`
 	Error     string `json:"error,omitempty"`
 	Policy    policy `json:"policy"`
+	Webhook   struct {
+		URLMasked string `json:"url_masked,omitempty"`
+		HasSecret bool   `json:"has_secret"`
+	} `json:"webhook"`
 }
 
 func (d *daemon) handleAPICategoriesGet(w http.ResponseWriter, r *http.Request) {
@@ -1201,6 +1205,8 @@ func (d *daemon) handleAPICategoriesGet(w http.ResponseWriter, r *http.Request) 
 			Name:   name,
 			Policy: cfg.rules(name),
 		}
+		view.Webhook.URLMasked = maskNotificationURL(view.Policy.PostWebhookURL)
+		view.Webhook.HasSecret = view.Policy.PostWebhookSecret != ""
 		if dest := cfg.roots[name]; dest != nil && dest.out != nil {
 			view.Bound = true
 			view.Path = dest.out.path
@@ -1235,11 +1241,18 @@ func (d *daemon) handleAPICategoryPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid category name")
 		return
 	}
-	var pol policy
-	if err := decodeJSON(r, &pol, 16<<10); err != nil {
+	// Leaving the webhook fields out keeps them; an empty URL removes the
+	// webhook and its secret.
+	var req struct {
+		policy
+		WebhookURL    *string `json:"post_webhook_url"`
+		WebhookSecret *string `json:"post_webhook_secret"`
+	}
+	if err := decodeJSON(r, &req, 16<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	pol := req.policy
 	if pol.Content != "" {
 		v := pol.Content == "video"
 		pol.VideoOnly = &v
@@ -1247,6 +1260,17 @@ func (d *daemon) handleAPICategoryPut(w http.ResponseWriter, r *http.Request) {
 	if err := d.updateConfig(func(c *config) error {
 		if c.Categories == nil {
 			c.Categories = map[string]policy{}
+		}
+		old := c.Categories[name]
+		pol.PostWebhookURL, pol.PostWebhookSecret = old.PostWebhookURL, old.PostWebhookSecret
+		if req.WebhookURL != nil {
+			pol.PostWebhookURL = strings.TrimSpace(*req.WebhookURL)
+		}
+		if req.WebhookSecret != nil && *req.WebhookSecret != "" {
+			pol.PostWebhookSecret = *req.WebhookSecret
+		}
+		if pol.PostWebhookURL == "" {
+			pol.PostWebhookSecret = ""
 		}
 		c.Categories[name] = pol
 		return nil

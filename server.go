@@ -183,6 +183,13 @@ func (d *daemon) syncLogSecretsLocked() {
 			secrets = append(secrets, n.UserKey)
 		}
 	}
+	for _, p := range d.cfg.Categories {
+		for _, sec := range []string{p.PostWebhookURL, p.PostWebhookSecret} {
+			if sec != "" {
+				secrets = append(secrets, sec)
+			}
+		}
+	}
 	for _, f := range d.cfg.RSS {
 		if f.URL != "" {
 			secrets = append(secrets, f.URL)
