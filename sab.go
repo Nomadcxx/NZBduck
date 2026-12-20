@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -85,6 +86,10 @@ func (d *daemon) handleSAB(w http.ResponseWriter, r *http.Request) {
 	if !fullAuth {
 		if nzbAuth && (mode == "addfile" || mode == "addurl") {
 			// Permitted by add-only NZB key.
+		} else if key == "" {
+			// SABnzbd's wording; Prowlarr and the arrs match on it.
+			sabError(w, "API Key Required")
+			return
 		} else {
 			sabError(w, "API Key Incorrect")
 			return
@@ -357,6 +362,9 @@ func (d *daemon) sabQueue(w http.ResponseWriter, r *http.Request) {
 		case "switch":
 			d.sabSwitch(w, r)
 			return
+		case "sort":
+			d.sabSort(w, r)
+			return
 		case "change_cat":
 			d.sabChangeCat(w, r)
 			return
@@ -605,6 +613,51 @@ func (d *daemon) sabSwitch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// sabSort orders the queue by name, size, remaining or avg_age (posting
+// date), ascending unless dir=desc. Like SABnzbd, priority still groups first.
+func (d *daemon) sabSort(w http.ResponseWriter, r *http.Request) {
+	items, err := d.listQueue("")
+	if err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	var compare func(a, b queueJobView) int
+	switch strings.ToLower(strings.TrimSpace(sabParam(r, "sort"))) {
+	case "name":
+		compare = func(a, b queueJobView) int {
+			return strings.Compare(strings.ToLower(cleanDisplayTitle(a.Name)), strings.ToLower(cleanDisplayTitle(b.Name)))
+		}
+	case "size", "bytes":
+		compare = func(a, b queueJobView) int { return cmp.Compare(a.Bytes, b.Bytes) }
+	case "remaining":
+		compare = func(a, b queueJobView) int { return cmp.Compare(a.RemainingBytes, b.RemainingBytes) }
+	case "avg_age":
+		posted, err := queuePostDates(d.db)
+		if err != nil {
+			sabError(w, err.Error())
+			return
+		}
+		compare = func(a, b queueJobView) int { return cmp.Compare(posted[a.ID], posted[b.ID]) }
+	default:
+		sabError(w, "unknown sort field (use name, size, remaining or avg_age)")
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(sabParam(r, "dir")), "desc") {
+		asc := compare
+		compare = func(a, b queueJobView) int { return asc(b, a) }
+	}
+	slices.SortStableFunc(items, compare)
+	ids := make([]int64, len(items))
+	for i, it := range items {
+		ids[i] = it.ID
+	}
+	if err := setQueueOrder(d.db, ids); err != nil {
+		sabError(w, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": true})
+}
+
 func (d *daemon) sabChangeCat(w http.ResponseWriter, r *http.Request) {
 	ids, err := parseNZOList(sabParam(r, "value"))
 	if err != nil || len(ids) == 0 {
@@ -673,8 +726,9 @@ func (d *daemon) sabHistory(w http.ResponseWriter, r *http.Request) {
 		case "delete", "purge":
 			delFiles := sabParam(r, "del_files") == "1" || strings.EqualFold(sabParam(r, "del_files"), "true")
 			val := strings.TrimSpace(sabParam(r, "value"))
-			if name == "purge" || strings.EqualFold(val, "all") || strings.EqualFold(val, "failed") {
-				failedOnly := strings.EqualFold(val, "failed") || sabParam(r, "failed_only") == "1"
+			scope := strings.ToLower(val)
+			if name == "purge" || scope == "all" || scope == "failed" || scope == "completed" {
+				failedOnly := scope == "failed" || sabParam(r, "failed_only") == "1"
 				items, err := d.listHistory("", "", failedOnly, nil)
 				if err != nil {
 					sabError(w, err.Error())
@@ -682,6 +736,9 @@ func (d *daemon) sabHistory(w http.ResponseWriter, r *http.Request) {
 				}
 				ids := []string{}
 				for _, it := range items {
+					if scope == "completed" && it.State == "failed" {
+						continue
+					}
 					if err := deleteHistory(d.db, it.ID, delFiles); err == nil {
 						ids = append(ids, it.NZOID)
 					}

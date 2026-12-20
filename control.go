@@ -533,6 +533,52 @@ func reorderJob(db *sql.DB, id int64, targetIdx int) (int, int, error) {
 	return finalIdx, prio, err
 }
 
+// setQueueOrder renumbers queue positions in the given job order. Priority
+// is untouched, so it still groups ahead of position.
+func setQueueOrder(db *sql.DB, ids []int64) error {
+	return inTx(db, func(tx *sql.Tx) error {
+		for i, id := range ids {
+			if _, err := tx.Exec("UPDATE jobs SET position=? WHERE id=? AND state NOT IN ('failed','discarded','completed','claimed')", i+1, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// queuePostDates gives each queued job's mean posting time, from its NZB's
+// file dates, for sorting by age. A job with no dates gets 0.
+func queuePostDates(db *sql.DB) (map[int64]int64, error) {
+	rows, err := db.Query("SELECT id, nzb FROM jobs WHERE state NOT IN ('failed','discarded','completed','claimed')")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]int64{}
+	for rows.Next() {
+		var id int64
+		var data []byte
+		if err := rows.Scan(&id, &data); err != nil {
+			return nil, err
+		}
+		n, err := parseNZB(data)
+		if err != nil {
+			continue
+		}
+		var sum, count int64
+		for _, f := range n.Files {
+			if date := f.Segments[0].Date; date > 0 {
+				sum += date
+				count++
+			}
+		}
+		if count > 0 {
+			out[id] = sum / count
+		}
+	}
+	return out, rows.Err()
+}
+
 // requestDiscard asks the worker to discard a job.
 func requestDiscard(db *sql.DB, arg string) error {
 	id, err := jobID(arg)

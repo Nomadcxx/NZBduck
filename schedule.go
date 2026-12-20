@@ -339,7 +339,9 @@ func (d *daemon) applySpeedLimitString(raw string) (string, error) {
 	var finalPct int
 	if err := d.updateConfig(func(c *config) error {
 		if isPct {
-			if pct > 0 && c.RateLimit <= 0 {
+			// 100% of no maximum is still unlimited; clients such as LunaSea
+			// send 100 to mean "no limit".
+			if pct > 0 && pct < 100 && c.RateLimit <= 0 {
 				return errors.New("configure a maximum speed limit (bytes_per_sec) before setting a percentage")
 			}
 			v := pct

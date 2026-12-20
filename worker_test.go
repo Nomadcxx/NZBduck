@@ -185,8 +185,8 @@ func TestWorkerRetriesCleanup(t *testing.T) {
 		t.Fatal("workspace survived", err)
 	}
 	// Each attempt logs what its providers did.
-	if log := stop(); !strings.Contains(log, "job 2: server-1 sent ") || !strings.Contains(log, ", 0 missing, 0 errors") {
-		t.Fatal("no provider statistics in the log")
+	if log := stop(); !strings.Contains(log, "job 2: server-1 sent ") || !strings.Contains(log, ", 0 missing\n") || strings.Contains(log, "0 errors") {
+		t.Fatal("no provider statistics in the log, or a zero error count that the log buffer would grade ERROR")
 	}
 }
 

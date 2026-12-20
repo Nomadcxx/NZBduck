@@ -154,7 +154,13 @@ func (w *worker) supervise(ctx context.Context, j download, n *nzb) error {
 	j.stats = &stats
 	defer func() {
 		for _, p := range stats.Providers {
-			w.log.Printf("job %d: %s sent %d bytes, %d missing, %d errors", j.id, p.Name, p.BytesConsumed, p.Missing, p.Errors)
+			// The log buffer grades a line containing "error" as ERROR, so
+			// the count only appears when there were some.
+			if p.Errors > 0 {
+				w.log.Printf("job %d: %s sent %d bytes, %d missing, %d errors", j.id, p.Name, p.BytesConsumed, p.Missing, p.Errors)
+			} else {
+				w.log.Printf("job %d: %s sent %d bytes, %d missing", j.id, p.Name, p.BytesConsumed, p.Missing)
+			}
 		}
 		if err := recordProviderStats(w.db, stats); err != nil {
 			w.log.Printf("record provider stats: %v", err)

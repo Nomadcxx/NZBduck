@@ -165,9 +165,9 @@ func TestSABAuthAndKeys(t *testing.T) {
 
 	// Missing or invalid key fails on all protected modes.
 	for _, mode := range []string{"queue", "history", "get_config", "fullstatus", "status", "warnings", "server_stats", "get_cats", "pause", "resume"} {
-		for _, k := range []string{"", "wrongkey"} {
+		for k, want := range map[string]string{"": "API Key Required", "wrongkey": "API Key Incorrect"} {
 			r := a.sabGet("mode=" + mode + "&apikey=" + k)
-			if r["status"] != false || r["error"] != "API Key Incorrect" {
+			if r["status"] != false || r["error"] != want {
 				t.Fatalf("mode=%s key=%q unexpectedly succeeded: %+v", mode, k, r)
 			}
 		}
