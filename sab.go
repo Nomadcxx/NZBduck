@@ -305,37 +305,40 @@ func (d *daemon) sabQueue(w http.ResponseWriter, r *http.Request) {
 	name := strings.ToLower(strings.TrimSpace(sabParam(r, "name")))
 	if name != "" {
 		switch name {
-		case "delete":
+		case "delete", "pause", "resume":
+			// value is "all" or a comma-separated nzo_id list. With "all",
+			// jobs the action does not fit, such as one unpacking, are skipped.
 			val := strings.TrimSpace(sabParam(r, "value"))
-			if strings.EqualFold(val, "all") {
+			all := strings.EqualFold(val, "all")
+			var ids []int64
+			if all {
 				items, err := d.listQueue("")
 				if err != nil {
 					sabError(w, err.Error())
 					return
 				}
-				deleted := []string{}
 				for _, it := range items {
-					if err := d.discardJob(it.ID); err == nil {
-						deleted = append(deleted, it.NZOID)
-					}
+					ids = append(ids, it.ID)
 				}
-				writeJSON(w, http.StatusOK, map[string]any{"status": true, "nzo_ids": deleted})
-				return
-			}
-			ids, err := parseNZOList(val)
-			if err != nil || len(ids) == 0 {
+			} else if parsed, err := parseNZOList(val); err == nil && len(parsed) > 0 {
+				ids = parsed
+			} else {
 				sabError(w, "invalid value")
 				return
 			}
-			deleted := []string{}
+			act := map[string]func(int64) error{"delete": d.discardJob, "pause": d.pauseJob, "resume": d.resumeJob}[name]
+			done := []string{}
 			for _, id := range ids {
-				if err := d.discardJob(id); err != nil {
+				if err := act(id); err != nil {
+					if all {
+						continue
+					}
 					sabError(w, err.Error())
 					return
 				}
-				deleted = append(deleted, fmt.Sprintf("SABnzbd_nzo_%d", id))
+				done = append(done, fmt.Sprintf("SABnzbd_nzo_%d", id))
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"status": true, "nzo_ids": deleted})
+			writeJSON(w, http.StatusOK, map[string]any{"status": true, "nzo_ids": done})
 			return
 		case "purge":
 			items, err := d.listQueue("")
@@ -347,38 +350,6 @@ func (d *daemon) sabQueue(w http.ResponseWriter, r *http.Request) {
 				_ = d.discardJob(it.ID)
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"status": true})
-			return
-		case "pause":
-			ids, err := parseNZOList(sabParam(r, "value"))
-			if err != nil || len(ids) == 0 {
-				sabError(w, "invalid value")
-				return
-			}
-			affectedIDs := []string{}
-			for _, id := range ids {
-				if err := d.pauseJob(id); err != nil {
-					sabError(w, err.Error())
-					return
-				}
-				affectedIDs = append(affectedIDs, fmt.Sprintf("SABnzbd_nzo_%d", id))
-			}
-			writeJSON(w, http.StatusOK, map[string]any{"status": true, "nzo_ids": affectedIDs})
-			return
-		case "resume":
-			ids, err := parseNZOList(sabParam(r, "value"))
-			if err != nil || len(ids) == 0 {
-				sabError(w, "invalid value")
-				return
-			}
-			affectedIDs := []string{}
-			for _, id := range ids {
-				if err := d.resumeJob(id); err != nil {
-					sabError(w, err.Error())
-					return
-				}
-				affectedIDs = append(affectedIDs, fmt.Sprintf("SABnzbd_nzo_%d", id))
-			}
-			writeJSON(w, http.StatusOK, map[string]any{"status": true, "nzo_ids": affectedIDs})
 			return
 		case "priority":
 			d.sabPriority(w, r)
@@ -434,6 +405,20 @@ func (d *daemon) sabQueue(w http.ResponseWriter, r *http.Request) {
 				filtered = append(filtered, it)
 			}
 		}
+	}
+	if raw := sabParam(r, "nzo_ids"); raw != "" {
+		ids, err := parseNZOList(raw)
+		if err != nil {
+			sabError(w, "invalid nzo_ids")
+			return
+		}
+		matched := make([]queueJobView, 0, len(ids))
+		for _, it := range filtered {
+			if slices.Contains(ids, it.ID) {
+				matched = append(matched, it)
+			}
+		}
+		filtered = matched
 	}
 	if search := strings.ToLower(strings.TrimSpace(sabParam(r, "search"))); search != "" {
 		matched := make([]queueJobView, 0, len(filtered))
