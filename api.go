@@ -81,6 +81,9 @@ func (d *daemon) registerNativeAPI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/settings", d.requireRead(d.handleAPISettingsGet))
 	mux.HandleFunc("PUT /api/v1/settings", d.requireWrite(d.handleAPISettingsPut))
 	mux.HandleFunc("POST /api/v1/settings/rebind", d.requireWrite(d.handleAPIRebind))
+	mux.HandleFunc("GET /api/v1/settings/export", d.requireRead(d.handleAPIConfigExport))
+	mux.HandleFunc("POST /api/v1/settings/export", d.requireWrite(d.handleAPIConfigExportSecrets))
+	mux.HandleFunc("GET /api/v1/diagnostics", d.requireRead(d.handleAPIDiagnostics))
 	mux.HandleFunc("POST /api/v1/settings/init-root", d.requireWrite(d.handleAPISettingsInitRoot))
 
 	mux.HandleFunc("GET /api/v1/keys", d.requireRead(d.handleAPIKeysGet))

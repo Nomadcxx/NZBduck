@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  apiDownload,
   apiFetch,
   formatTimestamp,
   LogEntry,
@@ -732,7 +733,77 @@ export const GeneralSettingsView: React.FC<NotifyProps & { onSettingsSaved?: () 
           </button>
         </div>
       </form>
+
+      <BackupCard onNotify={onNotify} />
     </div>
+  );
+};
+
+// BackupCard downloads config.toml (without or, after confirming, with its
+// secrets) and a diagnostics file that is safe to share.
+const BackupCard: React.FC<NotifyProps> = ({ onNotify }) => {
+  const [busy, setBusy] = useState('');
+  const [confirmSecrets, setConfirmSecrets] = useState(false);
+  const run = async (what: string, fn: () => Promise<void>) => {
+    setBusy(what);
+    try {
+      await fn();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Download failed', true);
+    } finally {
+      setBusy('');
+    }
+  };
+  return (
+    <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div className="card-header" style={{ marginBottom: 0 }}>
+        <div>
+          <h2 className="card-title"><IconDownload size={16} /> Backup &amp; Diagnostics</h2>
+          <p className="card-subtitle">Save your configuration, or a troubleshooting report to attach to a bug report.</p>
+        </div>
+      </div>
+      <div className="btn-row">
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={busy !== ''}
+          onClick={() => run('config', () => apiDownload('/api/v1/settings/export', 'nzbduck-config.toml'))}
+        >
+          <IconDownload size={13} /> Export config
+        </button>
+        <button type="button" className="btn btn-sm" disabled={busy !== ''} onClick={() => setConfirmSecrets(true)}>
+          <IconLock size={13} /> Export with secrets
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={busy !== ''}
+          onClick={() => run('diag', () => apiDownload('/api/v1/diagnostics', 'nzbduck-diagnostics.json'))}
+        >
+          <IconTerminal size={13} /> Download diagnostics
+        </button>
+      </div>
+      <span className="field-help">
+        The plain export leaves out API keys, passwords and secret URLs. Diagnostics also replace job and feed titles, server
+        addresses and usernames with placeholders; they keep folder paths, settings, counts, warnings and recent logs.
+      </span>
+      <ConfirmDialog
+        open={confirmSecrets}
+        title="Export config with secrets?"
+        description="The file will hold your API keys, server and archive passwords, notification tokens and secret feed and webhook URLs. Keep it somewhere private."
+        confirmLabel="Export with secrets"
+        busy={busy !== ''}
+        onCancel={() => setConfirmSecrets(false)}
+        onConfirm={() =>
+          run('secrets', () =>
+            apiDownload('/api/v1/settings/export', 'nzbduck-config-with-secrets.toml', {
+              method: 'POST',
+              body: JSON.stringify({ include_secrets: true }),
+            }),
+          ).then(() => setConfirmSecrets(false))
+        }
+      />
+    </section>
   );
 };
 

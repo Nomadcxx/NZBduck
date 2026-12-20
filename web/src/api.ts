@@ -500,6 +500,41 @@ export async function apiFetch<T>(
   return data as T;
 }
 
+/** apiDownload saves a response as a file, with apiFetch's CSRF handling. */
+export async function apiDownload(path: string, filename: string, options: RequestInit = {}): Promise<void> {
+  const headers = new Headers(options.headers);
+  const method = (options.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && csrfToken) {
+    headers.set('X-CSRF-Token', csrfToken);
+  }
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const resp = await fetch(path, { ...options, credentials: 'same-origin', headers });
+  const nextCsrf = resp.headers.get('X-New-CSRF-Token');
+  if (nextCsrf) {
+    csrfToken = nextCsrf;
+  }
+  if (!resp.ok) {
+    let msg = `HTTP ${resp.status}`;
+    try {
+      const data = await resp.json();
+      if (data && typeof data.error === 'string') msg = data.error;
+    } catch {
+      // Not JSON; keep the status.
+    }
+    throw new APIError(resp.status, msg);
+  }
+  const url = URL.createObjectURL(await resp.blob());
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
