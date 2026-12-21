@@ -690,13 +690,29 @@ func appendStageLog(db *sql.DB, attempt int64, stage, message string) {
 	if attempt <= 0 || db == nil {
 		return
 	}
-	_ = inTx(db, func(tx *sql.Tx) error {
+	_, _ = addStageEntry(db, attempt, stage, message, false)
+}
+
+// importerStage marks stage-log lines in which an importer such as
+// Plex2Jellyfin reports what it did with a published job.
+const importerStage = "Import"
+
+// addStageEntry appends one stage-log line. With skipRepeat it leaves the log
+// alone when the stage's previous line says the same thing.
+func addStageEntry(db *sql.DB, attempt int64, stage, message string, skipRepeat bool) (bool, error) {
+	added := false
+	err := inTx(db, func(tx *sql.Tx) error {
 		var raw string
 		if err := tx.QueryRow("SELECT stage_log FROM attempts WHERE id=?", attempt).Scan(&raw); err != nil {
 			return err
 		}
 		var entries []stageEntry
 		_ = json.Unmarshal([]byte(raw), &entries)
+		if skipRepeat {
+			if last := lastStageMessage(entries, stage); last == message {
+				return nil
+			}
+		}
 		entries = append(entries, stageEntry{Stage: stage, Time: time.Now().Unix(), Message: message})
 		if len(entries) > 64 {
 			entries = entries[len(entries)-64:]
@@ -705,9 +721,34 @@ func appendStageLog(db *sql.DB, attempt int64, stage, message string) {
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec("UPDATE attempts SET stage_log=? WHERE id=?", string(b), attempt)
-		return err
+		if _, err = tx.Exec("UPDATE attempts SET stage_log=? WHERE id=?", string(b), attempt); err != nil {
+			return err
+		}
+		added = true
+		return nil
 	})
+	return added, err
+}
+
+func lastStageMessage(entries []stageEntry, stage string) string {
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Stage == stage {
+			return entries[i].Message
+		}
+	}
+	return ""
+}
+
+// latestImporterNote returns the last thing an importer reported about the
+// job's current attempt, or "".
+func latestImporterNote(db *sql.DB, job int64) string {
+	var raw string
+	if db.QueryRow("SELECT coalesce(a.stage_log,'[]') FROM jobs j JOIN attempts a ON a.id=j.attempt WHERE j.id=?", job).Scan(&raw) != nil {
+		return ""
+	}
+	var entries []stageEntry
+	_ = json.Unmarshal([]byte(raw), &entries)
+	return lastStageMessage(entries, importerStage)
 }
 
 func recordProviderStats(db *sql.DB, stats nntppool.ClientStats) error {

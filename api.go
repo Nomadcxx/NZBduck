@@ -48,6 +48,7 @@ func (d *daemon) registerNativeAPI(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/history/{id}/claim", d.requireWrite(d.handleAPIHistoryClaim))
 	mux.HandleFunc("POST /api/v1/history/{id}/forget", d.requireWrite(d.handleAPIHistoryForget))
 	mux.HandleFunc("DELETE /api/v1/history/{id}", d.requireWrite(d.handleAPIHistoryDelete))
+	mux.HandleFunc("POST /api/v1/importer-report", d.requireWrite(d.handleAPIImporterReport))
 
 	mux.HandleFunc("GET /api/v1/disk", d.requireRead(d.handleAPIDisk))
 	mux.HandleFunc("GET /api/v1/warnings", d.requireRead(d.handleAPIWarnings))

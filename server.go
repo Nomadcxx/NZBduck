@@ -545,9 +545,13 @@ func (d *daemon) buildDiskReport() (diskReport, []systemWarning, bool, bool, err
 		unknownCount += len(out.Unknown)
 		for _, item := range out.Items {
 			if strings.HasPrefix(item.Reason, "warning:") {
+				message := fmt.Sprintf("Job %d (%s) finished %s ago, but nothing has picked up its %s of files from the category folder.", item.Job, out.Category, plainAge(item.Age), formatBytesHuman(item.Allocated))
+				if note := latestImporterNote(d.db, item.Job); note != "" {
+					message += " " + strings.TrimRight(note, ".") + "."
+				}
 				warnings = append(warnings, systemWarning{
 					Code: "unclaimed_threshold", Level: "WARNING",
-					Message: fmt.Sprintf("Job %d (%s) finished %s ago, but nothing has picked up its %s of files from the category folder.", item.Job, out.Category, plainAge(item.Age), formatBytesHuman(item.Allocated)), Time: now,
+					Message: message, Time: now,
 					Job: item.Job,
 				})
 			}

@@ -208,6 +208,7 @@ func TestAuditAuthSessionsRateLimitAndCSRF(t *testing.T) {
 		{http.MethodPost, "/api/v1/history/1/retry", "{}"},
 		{http.MethodPost, "/api/v1/history/1/claim", "{}"},
 		{http.MethodPost, "/api/v1/history/1/forget", "{}"},
+		{http.MethodPost, "/api/v1/importer-report", `{"path":"/tmp/x","outcome":"kept"}`},
 		{http.MethodDelete, "/api/v1/history/1", ""},
 		{http.MethodPut, "/api/v1/servers", `{"servers":[]}`},
 		{http.MethodPost, "/api/v1/servers/test", `{"address":"127.0.0.1:119"}`},
