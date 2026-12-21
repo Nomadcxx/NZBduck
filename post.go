@@ -406,12 +406,40 @@ func (p *processing) classify(files []payload) ([]payload, error) {
 	}
 	if mains == 0 {
 		if *p.policy.VideoOnly {
-			return nil, failure{"No video file was left after unpacking, and this category only accepts video."}
+			return nil, failure{"No video file was left after unpacking, and this category only accepts video." + largestLeftover(files)}
 		}
 		return nil, failure{"Nothing usable was left after unpacking and filtering."}
 	}
 	return kept, nil
 }
+
+// largestLeftover describes the biggest file that is neither parity nor an
+// archive by its extension and size, never its name, so a release whose video
+// has an unexpected extension can be diagnosed from the failure reason.
+func largestLeftover(files []payload) string {
+	var big *payload
+	for i, f := range files {
+		if f.parity || strings.HasSuffix(strings.ToLower(f.name), ".par2") || archiveName.MatchString(f.name) {
+			continue
+		}
+		if big == nil || f.size > big.size {
+			big = &files[i]
+		}
+	}
+	if big == nil {
+		return ""
+	}
+	size := formatBytesHuman(big.size)
+	ext := strings.ToLower(path.Ext(big.name))
+	if !extension.MatchString(ext) {
+		return fmt.Sprintf(" The largest file left is a file with no extension, %s.", size)
+	}
+	return fmt.Sprintf(" The largest file left is a %s file of %s.", ext, size)
+}
+
+// extension accepts what looks like a real file extension rather than the
+// tail of an obfuscated name.
+var extension = regexp.MustCompile(`^\.[a-z0-9]{1,5}$`)
 
 func (p *processing) run() error {
 	_, block, err := capacity(p.root)
