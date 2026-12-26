@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"golang.org/x/text/encoding/htmlindex"
 )
 
 // ponytail: keep one bounded document in memory. Stream larger NZBs if needed.
@@ -44,12 +46,23 @@ type segment struct {
 	Date int64 `xml:"-"`
 }
 
+// nzbCharset decodes the encoding an NZB declares. EasyNews and some indexers
+// send ISO-8859-1, and SABnzbd takes any encoding its XML parser knows.
+func nzbCharset(label string, r io.Reader) (io.Reader, error) {
+	enc, err := htmlindex.Get(label)
+	if err != nil {
+		return nil, err
+	}
+	return enc.NewDecoder().Reader(r), nil
+}
+
 // Decode exactly one document. xml.Unmarshal accepts trailing documents.
 func parseNZB(data []byte) (*nzb, error) {
 	if len(data) > maxNZBSize {
 		return nil, errNZBSize
 	}
 	d := xml.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))
+	d.CharsetReader = nzbCharset
 	var n nzb
 	for {
 		token, err := d.Token()
