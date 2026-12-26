@@ -321,8 +321,11 @@ func readNZB(path string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, maxNZBSize+1))
 }
 
+// publishedPath is where a job's output is: its library folder after a
+// handoff, otherwise its folder in the completion root.
 const publishedPath = `CASE WHEN pub.published IS NULL THEN '' ELSE
- coalesce((SELECT value FROM runtime_state WHERE key='published_root/'||pub.attempt),r.path)||'/'||pub.target END`
+ coalesce((SELECT value FROM runtime_state WHERE key='library_path/'||pub.attempt),
+ coalesce((SELECT value FROM runtime_state WHERE key='published_root/'||pub.attempt),r.path)||'/'||pub.target) END`
 
 // The queue holds unfinished jobs. History holds visible failed jobs. Cleanup
 // reports pending disposal from any attempt of the job.

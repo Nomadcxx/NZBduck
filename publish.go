@@ -594,7 +594,7 @@ func (p publication) reconcile(db *sql.DB, work *os.File, cfg config) error {
 	}
 	rules := cfg.rules(p.cat)
 	if !gone && rules.Library != "" {
-		if err = p.handoff(cfg, work, out, dir, rules.Library, rules.Content); err != nil {
+		if err = p.handoff(db, cfg, work, out, dir, rules.Library, rules.Content); err != nil {
 			return err
 		}
 		gone = true
@@ -686,7 +686,7 @@ func deobfuscate(files []payload, job string) bool {
 // handoff renames the verified job folder into a populated library. Only an
 // exact manifest with audio moves. A collision or any surprise leaves the
 // folder in the completion root for review, and the library is never cleaned.
-func (p publication) handoff(cfg config, work, out, dir *os.File, library, content string) error {
+func (p publication) handoff(db *sql.DB, cfg config, work, out, dir *os.File, library, content string) error {
 	for _, d := range cfg.roots {
 		for _, r := range []*boundRoot{d.out, d.stage, d.work} {
 			if r != nil && (overlaps(r.path, library) || overlaps(library, r.path)) {
@@ -756,7 +756,18 @@ func (p publication) handoff(cfg config, work, out, dir *os.File, library, conte
 	if err = errors.Join(dir.Chown(-1, int(st.Gid)), dir.Chmod(os.FileMode(0770|st.Mode&0005)), dir.Sync()); err != nil {
 		return err
 	}
+	// Record the new place first: a crash after the rename resumes without
+	// coming back here. History reports this path; nothing is deleted by it.
+	key := fmt.Sprintf("library_path/%d", p.attempt)
+	if _, err = db.Exec("INSERT OR REPLACE INTO runtime_state(key,value) VALUES(?,?)", key, filepath.Join(library, name)); err != nil {
+		return err
+	}
 	err = unix.Renameat2(int(out.Fd()), p.target, fd, name, unix.RENAME_NOREPLACE)
+	if err != nil {
+		if _, e := db.Exec("DELETE FROM runtime_state WHERE key=?", key); e != nil {
+			return errors.Join(err, e)
+		}
+	}
 	if errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ENOTEMPTY) {
 		return fmt.Errorf("library already has %s, needs review", name)
 	}

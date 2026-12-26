@@ -53,7 +53,7 @@ func TestSABLibraryHandoff(t *testing.T) {
 		data, _ := os.ReadFile(filepath.Join(book, "02.mp3"))
 		h := a.sabGet("mode=history&output=json&category=audio&apikey=" + a.apiKey)
 		slots := h["history"].(map[string]any)["slots"].([]any)
-		return string(data) == "track two" && len(slots) == 1 && slots[0].(map[string]any)["status"] == "Completed"
+		return string(data) == "track two" && len(slots) == 1 && slots[0].(map[string]any)["status"] == "Completed" && slots[0].(map[string]any)["storage"] == book
 	})
 	var state string
 	a.must(a.daemon.db.QueryRow("SELECT state FROM jobs WHERE category='audio'").Scan(&state))
@@ -86,12 +86,21 @@ func libraryHandoff(t *testing.T, e *env, out, parent string) {
 		return ""
 	}
 
+	storage := func(id string) (path string) {
+		e.must(e.db().QueryRow("SELECT "+publishedPath+` FROM jobs j JOIN publications pub ON pub.attempt=j.attempt
+			LEFT JOIN roots r ON r.category=j.category AND r.staging=0 WHERE j.id=?`, id).Scan(&path))
+		return path
+	}
+
 	id := add("Author - Good Book {{secret}}.nzb", m.post("01.mp3", []byte("track one"), 9),
 		m.post("cover.jpg", []byte("art"), 3), m.post("setup.exe", []byte("bad"), 3))
 	e.call("process")
 	book := filepath.Join(library, "Author - Good Book")
 	if e.read(filepath.Join(book, "01.mp3")) != "track one" || e.read(filepath.Join(book, "cover.jpg")) != "art" || state(id) != "claimed" {
 		t.Fatalf("handoff %s", state(id))
+	}
+	if got := storage(id); got != book {
+		t.Fatalf("storage after handoff %q", got)
 	}
 	if _, err := os.Stat(filepath.Join(book, "setup.exe")); !os.IsNotExist(err) {
 		t.Fatal("unsafe file reached the library")
@@ -118,6 +127,9 @@ func libraryHandoff(t *testing.T, e *env, out, parent string) {
 		if _, err := os.Stat(filepath.Join(out, strings.TrimSuffix(name, ".nzb"))); err != nil {
 			t.Fatalf("%s left the completion root: %v", name, err)
 		}
+		if got := storage(id); got != filepath.Join(out, strings.TrimSuffix(name, ".nzb")) {
+			t.Fatalf("%s storage without a handoff %q", name, got)
+		}
 	}
 	if names, _ := os.ReadDir(taken); len(names) != 1 || e.read(filepath.Join(taken, "mine.mp3")) != "owner" {
 		t.Fatal("collision touched the library")
@@ -131,6 +143,9 @@ func libraryHandoff(t *testing.T, e *env, out, parent string) {
 	e.call("process")
 	if e.read(filepath.Join(library, "Second Book", "02.m4b")) != "chapter" || state(id) != "claimed" {
 		t.Fatal("interrupted handoff")
+	}
+	if got := storage(id); got != filepath.Join(library, "Second Book") {
+		t.Fatalf("storage after an interrupted handoff %q", got)
 	}
 }
 
